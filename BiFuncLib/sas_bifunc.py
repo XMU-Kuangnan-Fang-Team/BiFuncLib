@@ -1,5 +1,8 @@
 import numpy as np
 import itertools
+from copy import deepcopy
+from time import perf_counter
+from scipy.sparse import issparse
 from GENetLib.fda_func import fd
 from GENetLib.plot_gene import plot_fd
 from GENetLib.fda_func import create_bspline_basis
@@ -12,7 +15,127 @@ from BiFuncLib.sas_main_func import (
     sasfclust_Mstep,
     sasfclust_Estep,
     classify,
+    _sas_prepare_data,
 )
+
+
+def _sas_copy_init_state(state, data, grid, G, q):
+    """Validate and copy a complete numeric initialization fixture."""
+    state = deepcopy(state)
+    if G < 1 or q < 1:
+        raise ValueError("init_state requires positive G and q")
+    N = len(np.unique(data["curve"]))
+    rows = q if G == 1 else q * G * (G - 1) // 2
+    expected = {
+        "S": (len(data["x"]), q),
+        "FullS": (len(grid), q),
+        "W": (q, q),
+        "AW_vec": (rows,),
+        "P_tot": (rows, G * q),
+    }
+    for name, shape in expected.items():
+        if name not in state or np.shape(state[name]) != shape:
+            raise ValueError(f"init_state[{name!r}] must have shape {shape}")
+        values = (
+            state[name].data
+            if issparse(state[name])
+            else np.asarray(state[name])
+        )
+        if not np.isfinite(values).all():
+            raise ValueError(f"init_state[{name!r}] must be finite")
+    for name, shape in {"mu": (G, q), "Gamma": (q, q), "pi": (G,)}.items():
+        if np.shape(state.get("parameters", {}).get(name)) != shape:
+            raise ValueError(
+                f"init_state parameters[{name!r}] must have shape {shape}"
+            )
+        if not np.isfinite(state["parameters"][name]).all():
+            raise ValueError(f"init_state parameters[{name!r}] must be finite")
+    for name, shape in {
+        "gamma": (N, G, q),
+        "piigivej": (N, G),
+        "gprod": (q, N * q),
+        "gcov": (q, N * q),
+    }.items():
+        if np.shape(state.get("vars", {}).get(name)) != shape:
+            raise ValueError(
+                f"init_state vars[{name!r}] must have shape {shape}"
+            )
+        if not np.isfinite(state["vars"][name]).all():
+            raise ValueError(f"init_state vars[{name!r}] must be finite")
+    sigma = np.asarray(state["parameters"].get("sigma"))
+    pi = np.asarray(state["parameters"]["pi"])
+    if np.any(pi < 0) or not np.isclose(pi.sum(), 1, rtol=1e-10, atol=1e-12):
+        raise ValueError("init_state pi must be nonnegative and sum to one")
+    posterior = np.asarray(state["vars"]["piigivej"])
+    if np.any(posterior < 0) or not np.allclose(
+        posterior.sum(axis=1), 1, rtol=1e-10, atol=1e-12
+    ):
+        raise ValueError(
+            "init_state posterior must be nonnegative with row sums one"
+        )
+    covariance = np.asarray(state["parameters"]["Gamma"])
+    if not np.allclose(covariance, covariance.T, rtol=1e-10, atol=1e-12):
+        raise ValueError(
+            "init_state Gamma must be symmetric positive semidefinite"
+        )
+    eigenvalues = np.linalg.eigvalsh(covariance)
+    if eigenvalues.min() < -1e-12 * max(1, np.abs(eigenvalues).max()):
+        raise ValueError(
+            "init_state Gamma must be symmetric positive semidefinite"
+        )
+    if sigma.size != 1 or not np.isfinite(sigma).all() or sigma.item() <= 0:
+        raise ValueError("init_state sigma must be a positive scalar")
+    if not np.array_equal(state["S"], state["FullS"][data["timeindex"] - 1]):
+        raise ValueError(
+            "init_state S must match FullS and the input time indices"
+        )
+    if "basis" not in state:
+        raise ValueError("init_state must include its basis object")
+    return state
+
+
+def _sas_fold_groups(N, K_fold, permutation):
+    """R cut(seq_len(N), breaks=K_fold), using zero-based positions."""
+    boundaries = np.linspace(0, N - 1, K_fold + 1)[1:-1]
+    group = np.searchsorted(boundaries, np.arange(N), side="left")
+    return [permutation[group == k] for k in range(K_fold)]
+
+
+def _sas_validate_fold_plan(fold_plan, N, K_fold):
+    if fold_plan is None:
+        return None
+    if len(fold_plan) != K_fold:
+        raise ValueError("fold_plan must contain K_fold test-index groups")
+    groups = []
+    for group in fold_plan:
+        values = np.asarray(group)
+        if (
+            values.ndim != 1
+            or not len(values)
+            or not np.all(values == np.floor(values))
+        ):
+            raise ValueError(
+                "Each fold must contain nonempty integer positions"
+            )
+        groups.append(values.astype(int))
+    positions = np.concatenate(groups)
+    if not np.array_equal(np.sort(positions), np.arange(N)):
+        raise ValueError(
+            "fold_plan must partition every zero-based curve position once"
+        )
+    return groups
+
+
+def _sas_subset_curves(X, timeindex, curve, positions):
+    groups = [np.flatnonzero(curve == position + 1) for position in positions]
+    indices = np.concatenate(groups)
+    return (
+        X[indices],
+        timeindex[indices],
+        np.concatenate(
+            [np.full(len(group), i + 1) for i, group in enumerate(groups)]
+        ),
+    )
 
 
 def sas_bifunc(
@@ -32,8 +155,18 @@ def sas_bifunc(
     init="kmeans",
     varcon="diagonal",
     lambda_s_ini=None,
+    *,
+    init_state=None,
+    init_labels=None,
 ):
+    """Fit SAS; optional fixed initialization supports cross-language checks.
 
+    ``init_labels`` follows input curve order, contains all G groups and may be
+    zero- or one-based. ``init_state`` is a complete initialization dictionary
+    (S/FullS/W/AW_vec/P_tot/basis/parameters/vars) and bypasses initialization.
+    It is copied before fitting. The two options are mutually exclusive.
+    """
+    fit_started = perf_counter()
     # Check parameters
     if par_LQA is None:
         par_LQA = {"eps_diff": 1e-6, "MAX_iter_LQA": 200, "eps_LQA": 1e-5}
@@ -44,53 +177,36 @@ def sas_bifunc(
     perc_rankpapp = None
     pert = None
     G = int(G)
+    if init_state is not None and init_labels is not None:
+        raise ValueError("Choose init_state or init_labels, not both")
     if G == 1:
         lambda_l = 0
     # Process input data format
-    if X is not None:
-        if X.ndim == 2:
-            n_t, n_obs = X.shape
-            if grid is None:
-                grid = np.linspace(0, 1, n_t)
-            if len(grid) != n_t:
-                raise ValueError("Length grid is wrong!")
-            vec_x = np.ravel(X, order="F")
-            timeindex_vec = np.tile(np.arange(1, len(grid) + 1), n_obs)
-            curve_vec = np.repeat(np.arange(1, n_obs + 1), len(grid))
-            vec = {"x": vec_x, "timeindex": timeindex_vec, "curve": curve_vec}
-        elif X.ndim == 1:
-            if grid is None:
-                raise ValueError(
-                    "For irregularly sampled functional data grid must be provided"
-                )
-            if timeindex is None:
-                raise ValueError(
-                    "For irregularly sampled functional timeindex grid must be provided"
-                )
-            if curve is None:
-                raise ValueError(
-                    "For irregularly sampled functional timeindex curve must be provided"
-                )
-            vec = {"x": np.array(X), "timeindex": timeindex, "curve": curve}
-        else:
-            raise ValueError("No data provided")
-    else:
+    if X is None:
         raise ValueError("No data provided")
-    data = vec
+    data, grid = _sas_prepare_data(X, timeindex, curve, grid)
 
     # Initialize parameters
-    initfit = sasfclust_init(
-        data=data,
-        pert=pert,
-        grid=grid,
-        q=q,
-        G=G,
-        der=der,
-        gamma_ada=gamma_ada,
-        lambda_s_ini=lambda_s_ini,
-        init=init,
-        varcon=varcon,
+    init_started = perf_counter()
+    initfit = (
+        _sas_copy_init_state(init_state, data, grid, G, q)
+        if init_state is not None
+        else sasfclust_init(
+            data=data,
+            pert=pert,
+            grid=grid,
+            q=q,
+            G=G,
+            der=der,
+            gamma_ada=gamma_ada,
+            lambda_s_ini=lambda_s_ini,
+            init=init,
+            varcon=varcon,
+            init_labels=init_labels,
+        )
     )
+    initialization_seconds = perf_counter() - init_started
+    solver_started = perf_counter()
     parameters = initfit["parameters"]
     vars_ = initfit["vars"]
     S = initfit["S"]
@@ -168,6 +284,8 @@ def sas_bifunc(
         ind += 1
 
     # Return results
+    solver_seconds = perf_counter() - solver_started
+    postprocess_started = perf_counter()
     mod = {
         "data": data,
         "parameters": parameters,
@@ -182,8 +300,24 @@ def sas_bifunc(
     }
     mean_fd = fd(parameters["mu"].T, basis)
     clus = classify(mod)
-    out = {"mod": mod, "mean_fd": mean_fd, "clus": clus}
+    out = {
+        "mod": mod,
+        "mean_fd": mean_fd,
+        "clus": clus,
+        "timings": {
+            "initialization_seconds": initialization_seconds,
+            "solver_seconds": solver_seconds,
+            "postprocess_seconds": perf_counter() - postprocess_started,
+            "total_seconds": perf_counter() - fit_started,
+        },
+        "initialization_source": (
+            "state"
+            if init_state is not None
+            else ("labels" if init_labels is not None else init)
+        ),
+    }
     return out
+
 
 # Cross-validation for parameter selection
 def sas_bifunc_cv(
@@ -209,17 +343,29 @@ def sas_bifunc_cv(
     m1=1,
     m2=0,
     m3=1,
+    *,
+    fold_plan=None,
 ):
+    """Select SAS parameters; fold_plan optionally fixes zero-based test groups.
+
+    A supplied plan is reused for every candidate. Without one, a new native
+    random permutation is drawn per candidate, following the original R flow.
+    """
+    cv_started = perf_counter()
+    fit_timings = []
     if lambda_l_seq is None:
-        lambda_l_seq = 10 ** np.arange(-1, 3)
+        lambda_l_seq = 10.0 ** np.arange(-1, 3)
     if lambda_s_seq is None:
-        lambda_s_seq = 10 ** np.arange(-5, -2)
+        lambda_s_seq = 10.0 ** np.arange(-5, -2)
     if G_seq is None:
         G_seq = [2]
     if X is None:
         raise ValueError("No data provided")
+    X = np.asarray(X, dtype=float)
     if np.ndim(X) == 2:
         N = X.shape[1]
+        if grid is None:
+            grid = np.linspace(0, 1, X.shape[0])
     elif np.ndim(X) == 1:
         if grid is None:
             raise ValueError(
@@ -235,21 +381,40 @@ def sas_bifunc_cv(
             )
         if np.max(timeindex) > len(grid):
             raise ValueError("Length of grid is wrong!")
+        canonical, grid = _sas_prepare_data(X, timeindex, curve, grid)
+        X, timeindex, curve = (
+            canonical["x"],
+            canonical["timeindex"],
+            canonical["curve"],
+        )
         N = len(np.unique(curve))
     else:
         raise ValueError("No data provided")
+    fixed_folds = None
+    if X_test is None:
+        if int(K_fold) != K_fold or not 2 <= K_fold <= N:
+            raise ValueError(
+                "K_fold must be an integer between 2 and the number of curves"
+            )
+        K_fold = int(K_fold)
+        fixed_folds = _sas_validate_fold_plan(fold_plan, N, K_fold)
+    elif fold_plan is not None:
+        raise ValueError("fold_plan is only used when X_test is omitted")
     # Generate parameter combinations
     comb_list = []
     G_seq_list = list(G_seq) if hasattr(G_seq, "__iter__") else [G_seq]
-    for g, ls, ll in itertools.product(G_seq_list, lambda_s_seq, lambda_l_seq):
+    for ll, ls, g in itertools.product(lambda_l_seq, lambda_s_seq, G_seq_list):
         comb_list.append((g, ls, ll))
     # K-fold CV or train-test split
     if X_test is None:
-        
+
         def parr_fun(ii):
             G_i, lambda_s_i, lambda_l_i = comb_list[ii]
-            ran_seq = np.random.permutation(np.arange(N))
-            split_vec = np.array_split(ran_seq, K_fold)
+            if fixed_folds is None:
+                ran_seq = np.random.permutation(np.arange(N))
+                split_vec = _sas_fold_groups(N, K_fold, ran_seq)
+            else:
+                split_vec = fixed_folds
             l_list = []
             zeros_list = []
             for lll in range(K_fold):
@@ -263,25 +428,8 @@ def sas_bifunc_cv(
                     timeindex_fold = None
                     curve_fold = None
                 elif np.ndim(X) == 1:
-                    X_fold = np.concatenate(
-                        [
-                            X[np.where(np.array(curve) == idx)]
-                            for idx in train_indices
-                        ]
-                    )
-                    timeindex_fold = np.concatenate(
-                        [
-                            np.array(timeindex)[
-                                np.where(np.array(curve) == idx)
-                            ]
-                            for idx in train_indices
-                        ]
-                    )
-                    curve_fold = np.concatenate(
-                        [
-                            np.full(np.sum(np.array(curve) == idx), idx)
-                            for idx in train_indices
-                        ]
+                    X_fold, timeindex_fold, curve_fold = _sas_subset_curves(
+                        X, timeindex, curve, train_indices
                     )
                 else:
                     raise ValueError("No data provided")
@@ -291,25 +439,8 @@ def sas_bifunc_cv(
                     timeindex_i = None
                     curve_i = None
                 elif np.ndim(X) == 1:
-                    X_i = np.concatenate(
-                        [
-                            X[np.where(np.array(curve) == idx)]
-                            for idx in test_indices
-                        ]
-                    )
-                    timeindex_i = np.concatenate(
-                        [
-                            np.array(timeindex)[
-                                np.where(np.array(curve) == idx)
-                            ]
-                            for idx in test_indices
-                        ]
-                    )
-                    curve_i = np.concatenate(
-                        [
-                            np.full(np.sum(np.array(curve) == idx), idx)
-                            for idx in test_indices
-                        ]
+                    X_i, timeindex_i, curve_i = _sas_subset_curves(
+                        X, timeindex, curve, test_indices
                     )
                 else:
                     raise ValueError("No data provided")
@@ -330,6 +461,7 @@ def sas_bifunc_cv(
                     plot=plot,
                     trace=trace,
                 )
+                fit_timings.append(mod.get("timings", {}))
                 l_val = loglik(
                     parameters=mod["mod"]["parameters"],
                     X=X_i,
@@ -350,6 +482,8 @@ def sas_bifunc_cv(
             return {"mean": mean_l, "sd": sd_l, "zeros": zeros_mean}
 
     else:
+        if grid_test is None:
+            grid_test = grid
         if not np.allclose(grid, grid_test):
             raise ValueError("Not equal grids between training and test set")
 
@@ -373,6 +507,7 @@ def sas_bifunc_cv(
                 plot=plot,
                 trace=trace,
             )
+            fit_timings.append(mod.get("timings", {}))
             l_val = loglik(
                 parameters=mod["mod"]["parameters"],
                 X=X_test,
@@ -405,5 +540,20 @@ def sas_bifunc_cv(
         "CV_sd": CV_sd,
         "zeros": zeros_all,
         "ms": (m1, m2, m3),
+    }
+    if fixed_folds is not None:
+        out["fold_plan"] = [group.copy() for group in fixed_folds]
+    out["timings"] = {
+        "cv_total_seconds": perf_counter() - cv_started,
+        "fit_count": len(fit_timings),
+        "fit_initialization_seconds": sum(
+            t.get("initialization_seconds", 0) for t in fit_timings
+        ),
+        "fit_solver_seconds": sum(
+            t.get("solver_seconds", 0) for t in fit_timings
+        ),
+        "fit_postprocess_seconds": sum(
+            t.get("postprocess_seconds", 0) for t in fit_timings
+        ),
     }
     return out

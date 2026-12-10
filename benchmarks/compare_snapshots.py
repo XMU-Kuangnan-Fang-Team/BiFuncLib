@@ -1,4 +1,5 @@
 """Compare locally generated result snapshots and RNG states exactly."""
+
 import argparse
 import json
 from pathlib import Path
@@ -8,10 +9,13 @@ import sys
 import numpy as np
 import pandas as pd
 
-
 SNAPSHOT_NAMES = (
-    "lbm_bifunc", "pf_bifunc", "sparse_bifunc", "sas_bifunc_cv",
-    "sas_bifunc", "local_bifunc",
+    "lbm_bifunc",
+    "pf_bifunc",
+    "sparse_bifunc",
+    "sas_bifunc_cv",
+    "sas_bifunc",
+    "local_bifunc",
 )
 
 
@@ -56,8 +60,11 @@ class ExactComparison:
             try:
                 if isinstance(a, pd.DataFrame):
                     pd.testing.assert_frame_equal(
-                        a, b, check_exact=True,
-                        check_index_type=True, check_column_type=True,
+                        a,
+                        b,
+                        check_exact=True,
+                        check_index_type=True,
+                        check_column_type=True,
                     )
                 elif isinstance(a, pd.Series):
                     pd.testing.assert_series_equal(
@@ -74,6 +81,30 @@ class ExactComparison:
                 if key not in b:
                     continue
                 key_path = f"{path}.{key}"
+                phase_names = {
+                    "initialization_seconds",
+                    "solver_seconds",
+                    "postprocess_seconds",
+                    "total_seconds",
+                }
+                if (
+                    key == "timings"
+                    and isinstance(a[key], dict)
+                    and isinstance(b[key], dict)
+                    and set(a[key]) == phase_names == set(b[key])
+                ):
+                    for side in (a[key], b[key]):
+                        if not all(
+                            isinstance(value, (float, int))
+                            and np.isfinite(value)
+                            and value >= 0
+                            for value in side.values()
+                        ):
+                            self.errors.append(
+                                f"{key_path}: invalid phase times"
+                            )
+                    self.excluded_runtime_paths.append(key_path)
+                    continue
                 if exclude_runtime and key == "runtime":
                     self.excluded_runtime_paths.append(key_path)
                     continue
@@ -111,7 +142,11 @@ def build_report(baseline, candidate):
     old_meta = json.loads((baseline / "metadata.json").read_text())
     new_meta = json.loads((candidate / "metadata.json").read_text())
     for key in ("script_sha256", "python", "versions", "threads"):
-        if key not in old_meta or key not in new_meta or old_meta[key] != new_meta[key]:
+        if (
+            key not in old_meta
+            or key not in new_meta
+            or old_meta[key] != new_meta[key]
+        ):
             comparison.errors.append(f"metadata.{key}: missing or differs")
     for metadata in (old_meta, new_meta):
         if metadata.get("iterations", 1) != 1:

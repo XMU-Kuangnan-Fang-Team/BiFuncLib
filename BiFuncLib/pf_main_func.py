@@ -1,8 +1,21 @@
 import numpy as np
+import hashlib
 from scipy.sparse import block_diag as sparse_block_diag
 from scipy.sparse import kron, eye, csr_matrix
 from scipy.sparse.linalg import cg
 from itertools import combinations
+
+from BiFuncLib._fusion_solver import CompleteGraphSolver
+
+
+def _csr_signature(matrix):
+    digest = hashlib.sha256()
+    digest.update(np.asarray(matrix.shape, dtype=np.int64).tobytes())
+    for values in (matrix.data, matrix.indices, matrix.indptr):
+        digest.update(values.dtype.str.encode("ascii"))
+        digest.update(np.asarray(values.shape, dtype=np.int64).tobytes())
+        digest.update(values.tobytes())
+    return digest.digest()
 
 
 # Generate the initial values of Beta
@@ -31,113 +44,125 @@ def inv_uty_cal(oridata_list, Y_list, D_d, n, q, p, gamma1, theta):
             UTU_list.append(np.dot(oridata_list[i][j].T, oridata_list[i][j]))
             UTY_list.append(np.dot(oridata_list[i][j].T, Y_list[i][j]))
     # Use sparse block diagonal matrix
-    UTU_mat = sparse_block_diag(UTU_list, format='csr')
+    UTU_mat = sparse_block_diag(UTU_list, format="csr")
     UTY_vec = np.concatenate([arr.flatten() for arr in UTY_list])
-    diagM = kron(eye(n * q), csr_matrix(D_d), format='csr')
+    diagM = kron(eye(n * q), csr_matrix(D_d), format="csr")
     term1 = csr_matrix(n * np.eye(n) - np.ones((n, n)))
-    A1TA1 = kron(term1, eye(p * q), format='csr')
+    A1TA1 = kron(term1, eye(p * q), format="csr")
     term2 = csr_matrix(q * np.eye(q) - np.ones((q, q)))
-    A2TA2 = kron(eye(n), kron(term2, eye(p), format='csr'), format='csr')
+    A2TA2 = kron(eye(n), kron(term2, eye(p), format="csr"), format="csr")
     matrix = UTU_mat + gamma1 * diagM + theta * A1TA1 + theta * A2TA2
-    
+    # Keep the public sparse matrix and return keys. The exact small-system
+    # shortcut is valid only when every curve has the identical Gram matrix.
+    if all(np.array_equal(UTU_list[0], gram) for gram in UTU_list[1:]):
+        try:
+            matrix._bifunclib_solver = CompleteGraphSolver(
+                UTU_list[0], D_d, n, q, gamma1, theta
+            )
+            matrix._bifunclib_signature = _csr_signature(matrix)
+        except np.linalg.LinAlgError:
+            pass
+
     return {"matrix": matrix, "UTY": UTY_vec}
 
 
-# Update the corresponding terms in ADMM algorithm
-def update_beta(inv, UTY, index1, index2, V1, V2, Lambda1, Lambda2, n, q, p, theta):
-    # Compute A1^T * (V1 + Lambda1/theta)
-    V1_tilde = V1 + Lambda1 / theta
-    A1TV1 = np.zeros((p * q, n))
-    A1TV1[:, 0] = np.sum(V1_tilde[:, index1[:, 0] == 0], axis=1)
-    for k in range(1, n - 1):
-        A1TV1[:, k] = np.sum(V1_tilde[:, index1[:, 0] == k], axis=1) - np.sum(
-            V1_tilde[:, index1[:, 1] == k], axis=1
+def _pair_incidence(index, size):
+    edges = np.arange(len(index))
+    return csr_matrix(
+        (
+            np.r_[np.ones(len(index)), -np.ones(len(index))],
+            (np.r_[index[:, 0], index[:, 1]], np.r_[edges, edges]),
+        ),
+        shape=(size, len(index)),
+    )
+
+
+def _row_adjoint(values, incidence):
+    return (incidence @ values.T).ravel()
+
+
+def _column_adjoint(values, incidence, n, p):
+    return (
+        (incidence @ values.T)
+        .reshape(incidence.shape[0], n, p)
+        .transpose(1, 0, 2)
+        .ravel()
+    )
+
+
+def _update_beta_with_edges(
+    inv,
+    UTY,
+    row_edges,
+    col_edges,
+    V1,
+    V2,
+    Lambda1,
+    Lambda2,
+    n,
+    q,
+    p,
+    theta,
+    solver=None,
+):
+    rhs = (
+        UTY
+        + theta * _row_adjoint(V1 + Lambda1 / theta, row_edges)
+        + theta * _column_adjoint(V2 + Lambda2 / theta, col_edges, n, p)
+    )
+    if solver is not None:
+        return solver.solve(rhs)
+    beta, exit_code = cg(inv, rhs, rtol=1e-6, maxiter=1000)
+    if exit_code != 0:
+        raise RuntimeError(
+            f"PF beta linear solve did not converge (CG info={exit_code})"
         )
-    A1TV1[:, n - 1] = -np.sum(V1_tilde[:, index1[:, 1] == n - 1], axis=1)
-    A1TV1_vec = A1TV1.T.flatten()
-    
-    # Compute A2^T * (V2 + Lambda2/theta)
-    V2_tilde = V2 + Lambda2 / theta
-    A2TV2_list = []
-    # Ordered integer indices keep cached edge memberships quadratic in size.
-    col_starts = [np.flatnonzero(index2[:, 0] == k) for k in range(q)]
-    col_ends = [np.flatnonzero(index2[:, 1] == k) for k in range(q)]
-    for i in range(n):
-        A2TV2_i = np.zeros((p, q))
-        A2TV2_i[:, 0] = np.sum(
-            V2_tilde[(i * p) : (i * p + p), col_starts[0]], axis=1
-        )
-        for k in range(1, q - 1):
-            A2TV2_i[:, k] = np.sum(
-                V2_tilde[(i * p) : (i * p + p), col_starts[k]], axis=1
-            ) - np.sum(
-                V2_tilde[(i * p) : (i * p + p), col_ends[k]], axis=1
-            )
-        A2TV2_i[:, q - 1] = -np.sum(
-            V2_tilde[(i * p) : (i * p + p), col_ends[q - 1]], axis=1
-        )
-        A2TV2_list.append(A2TV2_i.T.flatten())
-    A2TV2_vec = np.concatenate(A2TV2_list)
-    
-    # Use iterative solver instead of direct inverse
-    modified_rhs = UTY + theta * A1TV1_vec + theta * A2TV2_vec
-    Beta, exit_code = cg(inv, modified_rhs, rtol=1e-6, maxiter=1000)
-    
-    return Beta
+    return beta
+
+
+# Public helper retains arbitrary supplied pair ordering and matrix semantics.
+def update_beta(
+    inv, UTY, index1, index2, V1, V2, Lambda1, Lambda2, n, q, p, theta
+):
+    return _update_beta_with_edges(
+        inv,
+        UTY,
+        _pair_incidence(index1, n),
+        _pair_incidence(index2, q),
+        V1,
+        V2,
+        Lambda1,
+        Lambda2,
+        n,
+        q,
+        p,
+        theta,
+    )
+
+
+def _mcp_pair_update(differences, multipliers, gamma, theta, tau):
+    values = np.asarray(differences - multipliers / theta, dtype=float)
+    norms = np.linalg.norm(values, axis=0)
+    scale = np.ones_like(norms)
+    shrink = norms < tau * gamma
+    ratios = np.full(np.count_nonzero(shrink), np.inf)
+    np.divide(gamma / theta, norms[shrink], out=ratios, where=norms[shrink] > 0)
+    scale[shrink] = tau * theta / (tau * theta - 1) * np.maximum(0, 1 - ratios)
+    return values * scale
 
 
 def update_v1(Beta, Lambda1, index1, p, q, n, tau, theta, gamma2):
-    m1 = index1.shape[0]
-    V1 = np.zeros((p * q, m1))
-    U1 = np.zeros((p * q, m1))
     Beta_mat = Beta.reshape((n, p * q)).T
-    for l in range(m1):
-        i = index1[l, 0]
-        j = index1[l, 1]
-        U1[:, l] = Beta_mat[:, i] - Beta_mat[:, j] - Lambda1[:, l] / theta
-        norm_u = np.linalg.norm(U1[:, l])
-        if norm_u >= tau * gamma2:
-            V1[:, l] = U1[:, l]
-        else:
-            V1[:, l] = (
-                (tau * theta / (tau * theta - 1))
-                * np.maximum(
-                    0, (1 - (gamma2 / theta) / norm_u)
-                )
-                * U1[:, l]
-            )
-    return V1
+    differences = Beta_mat[:, index1[:, 0]] - Beta_mat[:, index1[:, 1]]
+    return _mcp_pair_update(differences, Lambda1, gamma2, theta, tau)
 
 
 def update_v2(Beta, Lambda2, index2, p, q, n, tau, theta, gamma2):
-    m2 = index2.shape[0]
-    V2 = np.zeros((p * n, m2))
-    U2 = np.zeros((p * n, m2))
-    Beta_mat = Beta.reshape((n, p * q)).T
-    Beta_newmat = np.zeros((p * n, q))
-    for j in range(q):
-        Beta_newmat[:, j] = Beta_mat[(j * p) : (j * p + p), :].T.flatten()
-    for l in range(m2):
-        i = index2[l, 0]
-        j = index2[l, 1]
-        U2[:, l] = Beta_newmat[:, i] - Beta_newmat[:, j] - Lambda2[:, l] / theta
-        norm_u = np.linalg.norm(U2[:, l])
-        if norm_u >= np.sqrt(n / q) * tau * gamma2:
-            V2[:, l] = U2[:, l]
-        else:
-            V2[:, l] = (
-                (tau * theta / (tau * theta - 1))
-                * np.maximum(
-                    0,
-                    (
-                        1
-                        - (np.sqrt(n / q) * gamma2 / theta)
-                        / norm_u
-                    ),
-                )
-                * U2[:, l]
-            )
-    return V2
+    Beta_newmat = Beta.reshape(n, q, p).transpose(0, 2, 1).reshape(n * p, q)
+    differences = Beta_newmat[:, index2[:, 0]] - Beta_newmat[:, index2[:, 1]]
+    return _mcp_pair_update(
+        differences, Lambda2, np.sqrt(n / q) * gamma2, theta, tau
+    )
 
 
 def update_Lambda1(Beta, V1, Lambda1_old, index1, theta, p, q, n):
@@ -151,18 +176,23 @@ def update_Lambda1(Beta, V1, Lambda1_old, index1, theta, p, q, n):
 
 
 def update_Lambda2(Beta, V2, Lambda2_old, index2, theta, p, q, n):
-    Beta_mat = Beta.reshape((n, p * q)).T
-    Beta_newmat = np.zeros((p * n, q))
-    for j in range(q):
-        start_index = j * p
-        end_index = start_index + p
-        Beta_newmat[:, j] = Beta_mat[start_index:end_index, :].T.flatten()
+    Beta_newmat = Beta.reshape(n, q, p).transpose(0, 2, 1).reshape(n * p, q)
     m2 = index2.shape[0]
     Lambda2 = np.zeros((p * n, m2))
     # Vectorized computation
     diff = Beta_newmat[:, index2[:, 0]] - Beta_newmat[:, index2[:, 1]]
     Lambda2 = Lambda2_old + theta * (V2 - diff)
     return Lambda2
+
+
+def _primal_residual_tolerance(beta_matrix, values, index, eps_abs, eps_rel):
+    """ADMM residual and tolerance use the complete pairwise Frobenius norms."""
+    differences = beta_matrix[:, index[:, 0]] - beta_matrix[:, index[:, 1]]
+    residual = np.linalg.norm(differences - values)
+    tolerance = np.sqrt(values.size) * eps_abs + eps_rel * max(
+        np.linalg.norm(differences), np.linalg.norm(values)
+    )
+    return residual, tolerance
 
 
 # Main ADMM function
@@ -186,43 +216,41 @@ def biclustr_admm(
     index1 = np.array(list(combinations(range(n), 2)))
     index2 = np.array(list(combinations(range(q), 2)))
     m1, m2 = index1.shape[0], index2.shape[0]
-    # Cache ordered memberships rather than cubic-size boolean masks.
-    row_starts = [np.flatnonzero(index1[:, 0] == k) for k in range(n)]
-    row_ends = [np.flatnonzero(index1[:, 1] == k) for k in range(n)]
-    col_starts = [np.flatnonzero(index2[:, 0] == k) for k in range(q)]
-    col_ends = [np.flatnonzero(index2[:, 1] == k) for k in range(q)]
+    row_edges = _pair_incidence(index1, n)
+    col_edges = _pair_incidence(index2, q)
 
     # Parameters initialization
     Beta_old = Beta_ini.copy()
     Beta_old_mat1 = Beta_old.reshape(n, p * q).T
-    Beta_old_mat2 = np.zeros((p * n, q))
-    for j in range(q):
-        Beta_old_mat2[:, j] = Beta_old_mat1[j * p : (j + 1) * p,].T.flatten()
-    V1_old = np.zeros((p * q, m1))
-    V2_old = np.zeros((p * n, m2))
-    for l in range(m1):
-        i, j = index1[l, 0], index1[l, 1]
-        V1_old[:, l] = Beta_old_mat1[:, i] - Beta_old_mat1[:, j]
-    for l in range(m2):
-        i, j = index2[l, 0], index2[l, 1]
-        V2_old[:, l] = Beta_old_mat2[:, i] - Beta_old_mat2[:, j]
+    Beta_old_mat2 = (
+        Beta_old.reshape(n, q, p).transpose(0, 2, 1).reshape(n * p, q)
+    )
+    V1_old = Beta_old_mat1[:, index1[:, 0]] - Beta_old_mat1[:, index1[:, 1]]
+    V2_old = Beta_old_mat2[:, index2[:, 0]] - Beta_old_mat2[:, index2[:, 1]]
     Lambda1_old = np.zeros((p * q, m1))
     Lambda2_old = np.zeros((p * n, m2))
-    
+
     # Get matrix and RHS from inv_UTY_result (now contains matrix instead of inverse)
     matrix = inv_UTY_result["matrix"]
     UTY = inv_UTY_result["UTY"]
-    
+    solver = getattr(matrix, "_bifunclib_solver", None)
+    if solver is not None and (
+        (solver.n, solver.q, solver.p) != (n, q, p)
+        or getattr(matrix, "_bifunclib_signature", None)
+        != _csr_signature(matrix)
+    ):
+        solver = None
+
     iters = 1
     stop_con = True
 
     # Iteration
     while stop_con and iters <= max_iter:
-        Beta_new = update_beta(
+        Beta_new = _update_beta_with_edges(
             matrix,  # Pass matrix instead of inv
             UTY,
-            index1,
-            index2,
+            row_edges,
+            col_edges,
             V1_old,
             V2_old,
             Lambda1_old,
@@ -231,6 +259,7 @@ def biclustr_admm(
             q,
             p,
             theta,
+            solver,
         )
         V1_new = update_v1(
             Beta_new, Lambda1_old, index1, p, q, n, tau, theta, gamma2
@@ -244,99 +273,33 @@ def biclustr_admm(
         Lambda2_new = update_Lambda2(
             Beta_new, V2_new, Lambda2_old, index2, theta, p, q, n
         )
-        
+
         Beta_new_mat1 = Beta_new.reshape(n, p * q).T
-        Beta_new_mat2 = np.zeros((p * n, q))
-        for j in range(q):
-            Beta_new_mat2[:, j] = Beta_new_mat1[
-                j * p : (j + 1) * p :,
-            ].T.flatten()
-        
-        # Compute residuals efficiently (avoid large matrices)
-        # Primal residual 1
-        pri_resi1_sq = 0
-        pri_tol1_max1 = 0
-        pri_tol1_max2 = 0
-        for l in range(m1):
-            i, j = index1[l, 0], index1[l, 1]
-            diff = Beta_new_mat1[:, i] - Beta_new_mat1[:, j]
-            residual = diff - V1_new[:, l]
-            pri_resi1_sq += np.sum(residual ** 2)
-            pri_tol1_max1 = max(pri_tol1_max1, np.sum(diff ** 2))
-            pri_tol1_max2 = max(pri_tol1_max2, np.sum(V1_new[:, l] ** 2))
-        pri_resi1 = np.sqrt(pri_resi1_sq)
-        pri_tol1 = np.sqrt(m1 * p * q) * eps_abs + eps_rel * max(
-            np.sqrt(pri_tol1_max1), np.sqrt(pri_tol1_max2)
+        Beta_new_mat2 = (
+            Beta_new.reshape(n, q, p).transpose(0, 2, 1).reshape(n * p, q)
         )
-        
-        # Primal residual 2
-        pri_resi2_sq = 0
-        pri_tol2_max1 = 0
-        pri_tol2_max2 = 0
-        for l in range(m2):
-            i, j = index2[l, 0], index2[l, 1]
-            diff = Beta_new_mat2[:, i] - Beta_new_mat2[:, j]
-            residual = diff - V2_new[:, l]
-            pri_resi2_sq += np.sum(residual ** 2)
-            pri_tol2_max1 = max(pri_tol2_max1, np.sum(diff ** 2))
-            pri_tol2_max2 = max(pri_tol2_max2, np.sum(V2_new[:, l] ** 2))
-        pri_resi2 = np.sqrt(pri_resi2_sq)
-        pri_tol2 = np.sqrt(m2 * p * n) * eps_abs + eps_rel * max(
-            np.sqrt(pri_tol2_max1), np.sqrt(pri_tol2_max2)
+
+        # Pairwise arrays have the same size as V1/V2, never a dense nqp system.
+        pri_resi1, pri_tol1 = _primal_residual_tolerance(
+            Beta_new_mat1, V1_new, index1, eps_abs, eps_rel
         )
-        
-        # Dual residual 1
-        dual_resi1_sq = 0
-        dual_tol1_sq = 0
-        # k = 0
-        diff0 = np.sum(V1_new[:, row_starts[0]], axis=1) - np.sum(V1_old[:, row_starts[0]], axis=1)
-        dual_resi1_sq += np.sum(diff0 ** 2)
-        dual_tol1_sq += np.sum(np.sum(Lambda1_new[:, row_starts[0]], axis=1) ** 2)
-        # k = 1 to n-2
-        for k in range(1, n - 1):
-            diff_k = (np.sum(V1_new[:, row_starts[k]], axis=1) -
-                     np.sum(V1_new[:, row_ends[k]], axis=1) -
-                     np.sum(V1_old[:, row_starts[k]], axis=1) +
-                     np.sum(V1_old[:, row_ends[k]], axis=1))
-            dual_resi1_sq += np.sum(diff_k ** 2)
-            lambda_diff = (np.sum(Lambda1_new[:, row_starts[k]], axis=1) -
-                          np.sum(Lambda1_new[:, row_ends[k]], axis=1))
-            dual_tol1_sq += np.sum(lambda_diff ** 2)
-        # k = n-1
-        diff_last = -np.sum(V1_new[:, row_ends[n - 1]], axis=1) + np.sum(V1_old[:, row_ends[n - 1]], axis=1)
-        dual_resi1_sq += np.sum(diff_last ** 2)
-        dual_tol1_sq += np.sum(np.sum(Lambda1_new[:, row_ends[n - 1]], axis=1) ** 2)
-        dual_resi1 = np.sqrt(dual_resi1_sq)
-        dual_tol1 = np.sqrt(n * p * q) * eps_abs + eps_rel * np.sqrt(dual_tol1_sq)
-        
-        # Dual residual 2
-        dual_resi2_sq = 0
-        dual_tol2_sq = 0
-        for i in range(n):
-            # k = 0
-            diff0_2 = (np.sum(V2_new[(i * p):(i * p + p), col_starts[0]], axis=1) -
-                      np.sum(V2_old[(i * p):(i * p + p), col_starts[0]], axis=1))
-            dual_resi2_sq += np.sum(diff0_2 ** 2)
-            dual_tol2_sq += np.sum(np.sum(Lambda2_new[(i * p):(i * p + p), col_starts[0]], axis=1) ** 2)
-            # k = 1 to q-2
-            for k in range(1, q - 1):
-                diff_k_2 = (np.sum(V2_new[(i * p):(i * p + p), col_starts[k]], axis=1) -
-                           np.sum(V2_new[(i * p):(i * p + p), col_ends[k]], axis=1) -
-                           np.sum(V2_old[(i * p):(i * p + p), col_starts[k]], axis=1) +
-                           np.sum(V2_old[(i * p):(i * p + p), col_ends[k]], axis=1))
-                dual_resi2_sq += np.sum(diff_k_2 ** 2)
-                lambda_diff_2 = (np.sum(Lambda2_new[(i * p):(i * p + p), col_starts[k]], axis=1) -
-                                np.sum(Lambda2_new[(i * p):(i * p + p), col_ends[k]], axis=1))
-                dual_tol2_sq += np.sum(lambda_diff_2 ** 2)
-            # k = q-1
-            diff_last_2 = (-np.sum(V2_new[(i * p):(i * p + p), col_ends[q - 1]], axis=1) +
-                          np.sum(V2_old[(i * p):(i * p + p), col_ends[q - 1]], axis=1))
-            dual_resi2_sq += np.sum(diff_last_2 ** 2)
-            dual_tol2_sq += np.sum(np.sum(Lambda2_new[(i * p):(i * p + p), col_ends[q - 1]], axis=1) ** 2)
-        
-        dual_resi2 = np.sqrt(dual_resi2_sq)
-        dual_tol2 = np.sqrt(n * p * q) * eps_abs + eps_rel * np.sqrt(dual_tol2_sq)
-        
+        pri_resi2, pri_tol2 = _primal_residual_tolerance(
+            Beta_new_mat2, V2_new, index2, eps_abs, eps_rel
+        )
+
+        dual_resi1 = theta * np.linalg.norm(
+            _row_adjoint(V1_new - V1_old, row_edges)
+        )
+        dual_tol1 = np.sqrt(n * p * q) * eps_abs + eps_rel * np.linalg.norm(
+            _row_adjoint(Lambda1_new, row_edges)
+        )
+        dual_resi2 = theta * np.linalg.norm(
+            _column_adjoint(V2_new - V2_old, col_edges, n, p)
+        )
+        dual_tol2 = np.sqrt(n * p * q) * eps_abs + eps_rel * np.linalg.norm(
+            _column_adjoint(Lambda2_new, col_edges, n, p)
+        )
+
         stop_con = (
             (pri_resi1 > pri_tol1)
             or (pri_resi2 > pri_tol2)
@@ -369,4 +332,17 @@ def biclustr_admm(
         "Lambda1": Lambda1_new,
         "Lambda2": Lambda2_new,
         "iter": iters,
+        "diagnostics": {
+            "converged": not stop_con,
+            "iterations": iters - 1,
+            "linear_solver": "complete_graph" if solver is not None else "cg",
+            "primal_residual_1": pri_resi1,
+            "primal_tolerance_1": pri_tol1,
+            "primal_residual_2": pri_resi2,
+            "primal_tolerance_2": pri_tol2,
+            "dual_residual_1": dual_resi1,
+            "dual_tolerance_1": dual_tol1,
+            "dual_residual_2": dual_resi2,
+            "dual_tolerance_2": dual_tol2,
+        },
     }

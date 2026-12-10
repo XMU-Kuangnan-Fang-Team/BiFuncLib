@@ -1,5 +1,5 @@
-import itertools
 import numpy as np
+import warnings
 
 from BiFuncLib.lbm_main_func import lbm_main_func
 
@@ -25,9 +25,10 @@ def lbm_bifunc(
 
     # Grid search over K and L values
     if len(K) > 1 or len(L) > 1:
-        models = list(itertools.product(K, L))
+        # R expand.grid varies its first argument fastest.
+        models = [(k, l) for l in L for k in K]
         RES = []
-        outNA = {"K": None, "icl": None}
+        diagnostics = []
         # Evaluate all K-L combinations
         for model in models:
             try:
@@ -43,8 +44,36 @@ def lbm_bifunc(
                     display=False,
                     init=init,
                 )
-            except Exception:
-                res_temp = outNA
+            except Exception as error:
+                message = f"{type(error).__name__}: {error}"
+                res_temp = {
+                    "K": model[0],
+                    "L": model[1],
+                    "icl": None,
+                    "error": message,
+                }
+                diagnostics.append(
+                    {
+                        "K": model[0],
+                        "L": model[1],
+                        "status": "failed",
+                        "error": message,
+                    }
+                )
+                warnings.warn(
+                    f"FunLBM candidate K={model[0]}, L={model[1]} failed: {message}",
+                    UserWarning,
+                    stacklevel=2,
+                )
+            else:
+                diagnostics.append(
+                    {
+                        "K": model[0],
+                        "L": model[1],
+                        "status": "completed",
+                        "iterations": len(res_temp["allPrms"]["Alphas"]),
+                    }
+                )
             RES.append(res_temp)
         # Extract ICL values for model selection
         models_with_icl = []
@@ -62,8 +91,10 @@ def lbm_bifunc(
                 best_icl = icl_value
                 best_model_index = i
         if best_model_index is None:
-            raise Exception("No models converge")
-        out = RES[best_model_index]
+            details = "; ".join(item.get("error", "") for item in diagnostics)
+            raise RuntimeError(f"No models converge: {details}")
+        # Keep allRes acyclic, as R's copy-on-modify list semantics do.
+        out = RES[best_model_index].copy()
         models_with_icl.sort(
             key=lambda item: item[2] if item[2] is not None else -np.inf,
             reverse=True,
@@ -74,6 +105,7 @@ def lbm_bifunc(
                 print("K =", mod[0], "L =", mod[1], "icl =", mod[2])
         out["allRes"] = RES
         out["criteria"] = models_with_icl
+        out["model_diagnostics"] = diagnostics
 
     # Single model evaluation (no grid search)
     else:

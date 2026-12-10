@@ -1,12 +1,14 @@
 import numpy as np
 from sklearn.cluster import KMeans
-from scipy.linalg import cholesky, solve, eig
+from scipy.linalg import cholesky, solve, eigh, block_diag
 import copy
 from GENetLib.fda_func import create_bspline_basis, create_fourier_basis
 from GENetLib.fda_func import inprod
 
 from GENetLib.BsplineFunc import BsplineFunc
 from BiFuncLib.fem_bifunc import fem_bifunc
+from BiFuncLib._fda_compat import basis_gram
+
 
 # Compute Adjusted Rand Index for clustering comparison
 def ari(x, y):
@@ -28,10 +30,12 @@ def ari(x, y):
     ari_value = (a - q) / ((ni + nj) / 2 - q)
     return ari_value
 
+
 # Create dummy (one-hot) encoding from cluster labels
 def dummy(Z, K):
     Z = np.asarray(Z).astype(int)
     return np.eye(K, dtype=int)[Z - 1]
+
 
 # Check and fix empty clusters by reassigning points
 def empty_class_check(W, Pw=None, display=False):
@@ -52,83 +56,95 @@ def empty_class_check(W, Pw=None, display=False):
         nb += 1
     return W
 
-# Functional PCA for dimensionality reduction
-def mypca_fd(fdobj_, center=True):
-    fdobj = copy.deepcopy(fdobj_)
-    if isinstance(fdobj, list):
-        mean_fd = [copy.deepcopy(fd) for fd in fdobj]
-        if center:
-            for i in range(len(fdobj)):
-                coefmean = np.mean(fdobj[i]["coefs"], axis=1)
-                fdobj[i]["coefs"] = fdobj[i]["coefs"] - coefmean[:, np.newaxis]
-                mean_fd[i]["coefs"] = coefmean
-        W_vars = {}
-        for i in range(len(fdobj)):
-            W_fdobj = inprod(fdobj[i]["basis"], fdobj[i]["basis"])
-            W_vars[f"W_var{i+1}"] = W_fdobj
-        prow = W_fdobj.shape[0]
-        pcol = len(fdobj) * prow
-        W1 = np.hstack([W_fdobj, np.zeros((prow, pcol - W_fdobj.shape[1]))])
-        W_list = []
-        for i in range(1, len(fdobj)):
-            left_zeros = np.zeros((prow, i * W_fdobj.shape[1]))
-            middle_matrix = W_vars[f"W_var{i+1}"]
-            right_zeros = np.zeros((prow, pcol - (i + 1) * W_fdobj.shape[1]))
-            W2 = np.hstack([left_zeros, middle_matrix, right_zeros])
-            W_list.append(W2)
-        W_tot = np.vstack([W1] + W_list)
-        coef = fdobj[0]["coefs"].T
-        for i in range(1, len(fdobj)):
-            coef = np.hstack((coef, fdobj[i]["coefs"].T))
-        W_chol = cholesky(W_tot)
-        mat_interm = (
-            coef @ W_chol / np.sqrt(fdobj[0]["coefs"].shape[1] - 1)
+
+def _pca_geometry(fdobj):
+    objects = fdobj if isinstance(fdobj, list) else [fdobj]
+    matrices = [basis_gram(obj["basis"]) for obj in objects]
+    W = block_diag(*matrices) if len(matrices) > 1 else matrices[0]
+    return W, cholesky(W)
+
+
+def _mypca_fd_core(fdobj, center=True, geometry=None, full=True):
+    objects = fdobj if isinstance(fdobj, list) else [fdobj]
+    if not objects:
+        raise ValueError("Functional PCA needs at least one data object")
+    coefficients = []
+    means = []
+    for obj in objects:
+        values = np.asarray(obj["coefs"])
+        if values.ndim != 2 or not np.isfinite(values).all():
+            raise ValueError(
+                "Functional PCA coefficients must be a finite matrix"
+            )
+        mean = np.mean(values, axis=1)
+        coefficients.append((values - mean[:, None] if center else values).T)
+        means.append(mean)
+    if any(item.shape[0] != coefficients[0].shape[0] for item in coefficients):
+        raise ValueError(
+            "Functional PCA data objects must have equal curve counts"
         )
-        cov = mat_interm.T @ mat_interm
-        valeurs_propres, vecteurs_propres = eig(cov)
-        valeurs_propres = valeurs_propres.real
-        bj = solve(W_chol, vecteurs_propres)
-        fonctionspropres = copy.deepcopy(fdobj[0])
-        fonctionspropres["coefs"] = bj
-        scores = coef @ W_tot @ bj
-        varprop = valeurs_propres / sum(valeurs_propres)
-        return {
-            "values": valeurs_propres,
-            "harmonics": fonctionspropres,
-            "scores": scores,
-            "U": bj,
-            "varprop": varprop,
-            "meanfd": mean_fd,
-            "Wmat": W_tot,
-        }
-    else:
+    coef = np.hstack(coefficients) if len(coefficients) > 1 else coefficients[0]
+    if coef.shape[0] < 2:
+        raise ValueError(
+            "Functional PCA needs at least two curves in each block"
+        )
+    W, W_chol = _pca_geometry(fdobj) if geometry is None else geometry
+    # W = R.T @ R for an upper Cholesky factor R. Transform observations
+    # with R.T; C @ R would give incorrect components for non-diagonal W.
+    mat_interm = 1 / np.sqrt(coef.shape[0] - 1) * np.dot(coef, W_chol.T)
+    cov = mat_interm.T @ mat_interm
+    # This is a symmetric covariance: retain decreasing eigenvalues, as R's
+    # Eigen does. General eig() neither exploits symmetry nor sorts its output.
+    values, vectors = eigh(cov)
+    values = np.maximum(values[::-1], 0)
+    bj = solve(W_chol, vectors[:, ::-1])
+    result = {"values": values, "U": bj, "Wmat": W}
+    if full:
         mean_fd = copy.deepcopy(fdobj)
         if center:
-            coefmean = np.mean(fdobj["coefs"], axis=1)
-            fdobj["coefs"] = fdobj["coefs"] - coefmean[:, np.newaxis]
-            mean_fd["coefs"] = np.array([coefmean]).T
-        W = inprod(fdobj["basis"], fdobj["basis"])
-        W[W < 1e-15] = 0
-        coef = fdobj["coefs"].T
-        W_chol = cholesky(W)
-        mat_interm = 1 / np.sqrt(coef.shape[0] - 1) * np.dot(coef, W_chol)
-        cov = mat_interm.T @ mat_interm
-        valeurs_propres, vecteurs_propres = eig(cov)
-        valeurs_propres = valeurs_propres.real
-        fonctionspropres = copy.deepcopy(fdobj)
-        bj = solve(W_chol, vecteurs_propres)
-        fonctionspropres["coefs"] = bj
-        scores = inprod(fdobj, fonctionspropres)
-        varprop = valeurs_propres / sum(valeurs_propres)
-        return {
-            "values": valeurs_propres,
-            "harmonics": fonctionspropres,
-            "scores": scores,
-            "U": bj,
-            "varprop": varprop,
-            "meanfd": mean_fd,
-            "Wmat": W,
-        }
+            targets = mean_fd if isinstance(mean_fd, list) else [mean_fd]
+            for target, mean in zip(targets, means):
+                target["coefs"] = mean[:, None]
+        if isinstance(fdobj, list):
+            harmonics = []
+            offset = 0
+            for obj, coef_part in zip(objects, coefficients):
+                part = copy.deepcopy(obj)
+                count = coef_part.shape[1]
+                part["coefs"] = bj[offset : offset + count, :]
+                harmonics.append(part)
+                offset += count
+        else:
+            harmonics = copy.deepcopy(objects[0])
+            harmonics["coefs"] = bj
+        total = np.sum(values)
+        result.update(
+            {
+                "harmonics": harmonics,
+                "scores": coef @ W @ bj,
+                "varprop": (
+                    values / total if total > 0 else np.zeros_like(values)
+                ),
+                "meanfd": mean_fd,
+            }
+        )
+    return result
+
+
+# Public PCA keeps every output; the internal M-step requests only what it uses.
+def mypca_fd(fdobj_, center=True):
+    """Functional PCA; list input returns one harmonic FD per input basis."""
+    return _mypca_fd_core(fdobj_, center=center)
+
+
+def _block_matrix(values, row_mask, col_mask):
+    block = values[row_mask, :, :][:, col_mask, :]
+    if not block.shape[0] or not block.shape[1]:
+        raise ValueError("One bicluster is empty")
+    return np.column_stack(
+        [block[:, :, index].flatten("F") for index in range(block.shape[2])]
+    )
+
 
 # Cattell scree test to determine number of components
 def cattell(x, thd=0.01):
@@ -141,52 +157,62 @@ def cattell(x, thd=0.01):
             break
     return d
 
-# Compute assignment cost with a block projection already evaluated.
-def _estep_cost(xx, mu, a, b, d, Qkl, k, l, prior):
+
+def _projection_context(Q, gram):
+    return gram, Q, np.dot(gram, Q)
+
+
+def _projection_norms(centered, projection):
+    # Functional L2 geometry: Q.T @ W @ Q == I. Using Euclidean norms of
+    # coefficient projections is valid only for an orthonormal input basis.
+    gram, Q, weighted_Q = projection
+    scores = centered @ weighted_Q
+    residual = centered - scores @ Q.T
+    signal_norm = np.sum(np.square(scores), axis=1)
+    residual_norm = np.sum((residual @ gram) * residual, axis=1)
+    return signal_norm, np.maximum(residual_norm, 0)
+
+
+# Compute assignment cost with basis geometry already evaluated.
+def _estep_cost(xx, mu, a, b, d, projection, k, l, prior):
     nbasis = xx.shape[1]
-    Pa = (
-        (xx - np.ones((xx.shape[0], 1)) @ mu[k, l, :].reshape(1, -1))
-        @ Qkl
-        @ Qkl.T
-    )
-    Pb = Pa + (np.ones((xx.shape[0], 1)) @ mu[k, l, :].reshape(1, -1)) - xx
+    signal_norm, residual_norm = _projection_norms(xx - mu[k, l, :], projection)
     A = (
-        1 / a[k, l] * np.sum(np.square(Pa), axis=1)
-        + 1 / b[k, l] * np.sum(np.square(Pb), axis=1)
+        1 / a[k, l] * signal_norm
+        + 1 / b[k, l] * residual_norm
         + d[k, l] * np.log(a[k, l])
         + (nbasis - d[k, l]) * np.log(b[k, l])
         - 2 * np.log(prior)
     )
     return A.T
 
+
 # Compute cost for row cluster assignment
 def estep_Z_cost(xx, alpha, beta, mu, a, b, d, Q, k, l, Wmat):
-    Qkl = np.dot(Wmat[k][l], Q[k][l])
-    return _estep_cost(xx, mu, a, b, d, Qkl, k, l, beta[l])
+    projection = _projection_context(Q[k][l], Wmat[k][l])
+    return _estep_cost(xx, mu, a, b, d, projection, k, l, beta[l])
+
 
 # Compute cost for column cluster assignment
 def estep_W_cost(xx, alpha, beta, mu, a, b, d, Q, k, l, Wmat):
-    Qkl = np.dot(Wmat[k][l], Q[k][l])
-    return _estep_cost(xx, mu, a, b, d, Qkl, k, l, alpha[k])
+    projection = _projection_context(Q[k][l], Wmat[k][l])
+    return _estep_cost(xx, mu, a, b, d, projection, k, l, alpha[k])
+
 
 # Compute log-likelihood cost for given block
 def estep_lik_cost(xx, alpha, beta, mu, a, b, d, Q, k, l, Wmat):
     nbasis = xx.shape[1]
-    Qkl = Wmat[k][l] @ np.array(Q[k][l])
-    Pa = (
-        (xx - np.ones((xx.shape[0], 1)) @ mu[k, l, :].reshape(1, -1))
-        @ Qkl
-        @ Qkl.T
-    )
-    Pb = Pa + (np.ones((xx.shape[0], 1)) @ mu[k, l, :].reshape(1, -1) - xx)
+    projection = _projection_context(Q[k][l], Wmat[k][l])
+    signal_norm, residual_norm = _projection_norms(xx - mu[k, l, :], projection)
     A = (
-        1 / a[k, l] * np.sum(np.square(Pa), axis=1)
-        + 1 / b[k, l] * np.sum(np.square(Pb), axis=1)
+        1 / a[k, l] * signal_norm
+        + 1 / b[k, l] * residual_norm
         + d[k, l] * np.log(a[k, l])
         + (nbasis - d[k, l]) * np.log(b[k, l])
         + nbasis * np.log(2 * np.pi)
     )
     return A.T
+
 
 # E-step: update row cluster probabilities
 def estep_Z(X, alpha, beta, mu, a, b, d, Q, W, Wmat):
@@ -202,25 +228,23 @@ def estep_Z(X, alpha, beta, mu, a, b, d, Q, W, Wmat):
         for l in range(L):
             Xl = col_data[l]
             if col_counts[l] == 1 or Xl.shape[1]:
-                Qkl = np.dot(Wmat[k][l], Q[k][l])
+                projection = _projection_context(Q[k][l], Wmat[k][l])
             if col_counts[l] == 1:
                 A[:, col_masks[l]] = _estep_cost(
-                    Xl, mu, a, b, d, Qkl, k, l, beta[l]
-                )
+                    Xl[:, 0, :], mu, a, b, d, projection, k, l, beta[l]
+                ).reshape(-1, 1)
             else:
                 A[:, col_masks[l]] = np.column_stack(
                     [
                         _estep_cost(
-                            Xl[:, j, :], mu, a, b, d, Qkl, k, l, beta[l]
+                            Xl[:, j, :], mu, a, b, d, projection, k, l, beta[l]
                         ).T
                         for j in range(Xl.shape[1])
                     ]
                 )
-        P[:, k] = np.nansum(-1 / 2 * A, axis=1)
-    P = np.array(
-        [1 / np.sum(np.exp(row - row[k])) for row in P for k in range(K)]
-    ).reshape(P.shape)
-    return P
+        P[:, k] = np.sum(-1 / 2 * A, axis=1) + np.log(alpha[k])
+    return _row_probabilities(P)
+
 
 # E-step: update column cluster probabilities
 def estep_W(X, alpha, beta, mu, a, b, d, Q, Z, Wmat):
@@ -236,25 +260,31 @@ def estep_W(X, alpha, beta, mu, a, b, d, Q, Z, Wmat):
         for k in range(K):
             Xk = row_data[k]
             if row_counts[k] == 1 or Xk.shape[1]:
-                Qkl = np.dot(Wmat[k][l], Q[k][l])
+                projection = _projection_context(Q[k][l], Wmat[k][l])
             if row_counts[k] == 1:
                 A[row_masks[k], :] = _estep_cost(
-                    Xk, mu, a, b, d, Qkl, k, l, alpha[k]
-                )
+                    Xk[0, :, :], mu, a, b, d, projection, k, l, alpha[k]
+                ).reshape(1, -1)
             else:
                 A[row_masks[k], :] = np.column_stack(
                     [
                         _estep_cost(
-                            Xk[:, j, :], mu, a, b, d, Qkl, k, l, alpha[k]
+                            Xk[:, j, :], mu, a, b, d, projection, k, l, alpha[k]
                         ).T
                         for j in range(Xk.shape[1])
                     ]
                 )
-        P[:, l] = np.nansum(-1 / 2 * A, axis=0)
-    P = np.array(
-        [1 / np.sum(np.exp(row - row[l])) for row in P for l in range(L)]
-    ).reshape(P.shape)
-    return P
+        P[:, l] = np.sum(-1 / 2 * A, axis=0) + np.log(beta[l])
+    return _row_probabilities(P)
+
+
+def _row_probabilities(log_scores):
+    maxima = np.max(log_scores, axis=1, keepdims=True)
+    if not np.isfinite(maxima).all():
+        raise ValueError("No finite assignment likelihood for one observation")
+    weights = np.exp(log_scores - maxima)
+    return weights / np.sum(weights, axis=1, keepdims=True)
+
 
 # Compute complete data log-likelihood
 def compute_complete_likelihood(X, alpha, beta, mu, a, b, d, Q, Z, W, Wmat):
@@ -262,26 +292,34 @@ def compute_complete_likelihood(X, alpha, beta, mu, a, b, d, Q, Z, W, Wmat):
     lik = np.sum(Z @ np.log(alpha)) + np.sum(W @ np.log(beta))
     for l in range(L):
         for k in range(K):
-            if np.sum(W[:, l]) == 1 or np.sum(Z[:, k]) == 1:
-                Xkl = X[Z[:, k] == 1][:, W[:, l] == 1]
-            else:
-                block = X[Z[:, k] == 1, :, :][:, W[:, l] == 1, :]
-                Xkl = np.column_stack(
-                    [
-                        block[:, :, t].flatten("F")
-                        for t in range(X.shape[2])
-                    ]
-                )
+            Xkl = _block_matrix(X, Z[:, k] == 1, W[:, l] == 1)
             lik = lik - 0.5 * np.sum(
                 estep_lik_cost(Xkl, alpha, beta, mu, a, b, d, Q, k, l, Wmat)
             )
     return lik
 
+
 # Compute mode (most frequent value) along axis
 def mode(x):
-    ux = np.unique(x)
-    counts = np.array([np.sum(x == u) for u in ux])
-    return ux[np.argmax(counts)]
+    ux, first, counts = np.unique(x, return_index=True, return_counts=True)
+    tied = np.flatnonzero(counts == np.max(counts))
+    return ux[tied[np.argmin(first[tied])]]
+
+
+def _sem_converged(likelihood, last_index, burn):
+    completed = last_index + 1
+    if burn <= 5 or completed <= burn or completed < 6:
+        return False
+    window = likelihood[last_index - 5 : last_index + 1]
+    return np.sum(np.abs(np.diff(window))) < 1e-6
+
+
+def _normalized_weights(weights):
+    weights = np.asarray(weights, dtype=float)
+    if not np.isfinite(weights).all() or np.any(weights <= 0):
+        raise ValueError("Mixture weights must be finite and positive")
+    return weights / np.sum(weights)
+
 
 # Main funLBM algorithm for functional biclustering
 def lbm_main_func(
@@ -422,7 +460,7 @@ def lbm_main_func(
             print("Initialization: kmeans...")
         data = np.array([X_tot[i, :, :].flatten("F") for i in range(N)])
         cls_ = KMeans(n_clusters=K, n_init=1, init="random").fit(data).labels_
-        Z = dummy(cls_, K)
+        Z = dummy(cls_ + 1, K)
     else:
         print("Initialization: random...")
         Z = np.random.multinomial(1, alpha / np.sum(alpha), size=N)
@@ -470,7 +508,7 @@ def lbm_main_func(
     elif init == "kmeans":
         data = np.array([X_tot[:, j, :].flatten("F") for j in range(p)])
         cls_ = KMeans(n_clusters=L, n_init=1, init="random").fit(data).labels_
-        W = dummy(cls_, L)
+        W = dummy(cls_ + 1, L)
     else:
         W = np.random.multinomial(1, beta / np.sum(beta), size=p)
     W = empty_class_check(W)
@@ -507,6 +545,8 @@ def lbm_main_func(
     Betas[0, :] = beta
     Zs[:, 0] = np.argmax(Z, axis=1)
     Ws[:, 0] = np.argmax(W, axis=1)
+    # Basis geometry stays fixed while only block coefficients change.
+    pca_geometry = _pca_geometry(obj)
 
     # SEM-Gibbs iteration
     for it in range(maxit):
@@ -515,16 +555,7 @@ def lbm_main_func(
         # M step
         for k in range(K):
             for l in range(L):
-                if np.sum(W[:, l]) == 1 or np.sum(Z[:, k]) == 1:
-                    x = C_tot[Z[:, k] == 1, :, :][:, W[:, l] == 1, :]
-                else:
-                    block = C_tot[Z[:, k] == 1, :, :][:, W[:, l] == 1, :]
-                    x = np.column_stack(
-                        [
-                            block[:, :, t].flatten("F")
-                            for t in range(C_tot.shape[2])
-                        ]
-                    )
+                x = _block_matrix(C_tot, Z[:, k] == 1, W[:, l] == 1)
                 if x.ndim == 1:
                     x = x.reshape(1, -1)
                 alpha[k] = np.sum(Z[:, k] == 1) / N
@@ -537,14 +568,21 @@ def lbm_main_func(
                 else:
                     for f in range(len(X)):
                         obj[f]["coefs"] = x[:, f * nbasis : (f + 1) * nbasis].T
-                dc = mypca_fd(obj)
+                dc = _mypca_fd_core(obj, geometry=pca_geometry, full=False)
                 d[k, l] = cattell(dc["values"])
                 a[k, l] = np.mean(dc["values"][: int(d[k, l])])
                 b[k, l] = np.mean(
                     dc["values"][int(d[k, l]) : len(dc["values"])]
                 )
+                # Degenerate blocks need positive variances for finite densities.
+                a[k, l] = max(a[k, l], 1e-6)
+                b[k, l] = max(b[k, l], 1e-6)
                 Q[k][l] = dc["U"][:, : int(d[k, l])]
                 Wmat[k][l] = dc["Wmat"]
+
+        # The existing 0.05 floor above is stabilization, not extra mass.
+        alpha = _normalized_weights(alpha)
+        beta = _normalized_weights(beta)
 
         # SE step
         for r in range(gibbs_it):
@@ -571,40 +609,41 @@ def lbm_main_func(
         Betas[it, :] = beta
         Zs[:, it] = np.argmax(Z, axis=1)
         Ws[:, it] = np.argmax(W, axis=1)
-        if burn > 5 and it > burn:
-            if sum(abs(np.diff(lik[it : (it - 6) : -1]))) < 1e-6:
-                burn = it - 5
-                break
+        if _sem_converged(lik, it, burn):
+            burn = it + 1 - 5
+            break
 
     # Averaging and computing MAP parameters
-    alpha = np.mean(Alphas[burn : it + 1, :], axis=0)
-    beta = np.mean(Betas[burn : it + 1, :], axis=0)
-    Z = dummy(np.apply_along_axis(mode, 1, Zs[:, burn : it + 1]), K)
+    posterior_start = max(0, burn - 1)
+    alpha = _normalized_weights(
+        np.mean(Alphas[posterior_start : it + 1, :], axis=0)
+    )
+    beta = _normalized_weights(
+        np.mean(Betas[posterior_start : it + 1, :], axis=0)
+    )
+    Z = dummy(
+        np.apply_along_axis(mode, 1, Zs[:, posterior_start : it + 1]) + 1, K
+    )
     Z = empty_class_check(Z, Pz)
-    W = dummy(np.apply_along_axis(mode, 1, Ws[:, burn : it + 1]), L)
+    W = dummy(
+        np.apply_along_axis(mode, 1, Ws[:, posterior_start : it + 1]) + 1, L
+    )
     W = empty_class_check(W, Pw)
     for k in range(K):
         for l in range(L):
-            if np.sum(W[:, l]) == 1 or np.sum(Z[:, k]) == 1:
-                x = C_tot[Z[:, k] == 1, :, :][:, W[:, l] == 1, :]
-            else:
-                block = C_tot[Z[:, k] == 1, :, :][:, W[:, l] == 1, :]
-                x = np.column_stack(
-                    [
-                        block[:, :, t].flatten("F")
-                        for t in range(C_tot.shape[2])
-                    ]
-                )
+            x = _block_matrix(C_tot, Z[:, k] == 1, W[:, l] == 1)
             mu[k, l, :] = np.mean(x, axis=0)
             if not isinstance(X, list):
                 obj["coefs"] = x.T
             else:
                 for f in range(len(X)):
                     obj[f]["coefs"] = x[:, f * nbasis : (f + 1) * nbasis].T
-            dc = mypca_fd(obj)
+            dc = _mypca_fd_core(obj, geometry=pca_geometry, full=False)
             d[k, l] = cattell(dc["values"])
             a[k, l] = np.mean(dc["values"][: int(d[k, l])])
             b[k, l] = np.mean(dc["values"][int(d[k, l]) : len(dc["values"])])
+            a[k, l] = max(a[k, l], 1e-6)
+            b[k, l] = max(b[k, l], 1e-6)
             Q[k][l] = dc["U"][:, : int(d[k, l])]
             Wmat[k][l] = dc["Wmat"]
     b[b < 1e-6] = 1e-6

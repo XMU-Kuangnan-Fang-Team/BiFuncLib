@@ -1,0 +1,3 @@
+R version 4.3.2 (2023-10-31 ucrt)
+sasfunclust 1.0.0
+Only deterministic initialization (hierarchical/G=1) and local operators; no full fit or CV.

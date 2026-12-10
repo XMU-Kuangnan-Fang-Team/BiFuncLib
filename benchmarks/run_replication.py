@@ -1,4 +1,5 @@
 """Run an externally supplied ITER=1 script and capture results and RNG states."""
+
 import argparse
 import ast
 import functools
@@ -14,7 +15,6 @@ import runpy
 import sys
 import time
 
-
 CAPTURE_FUNCTIONS = (
     ("lbm_bifunc", "lbm_bifunc"),
     ("pf_bifunc", "pf_bifunc"),
@@ -24,7 +24,9 @@ CAPTURE_FUNCTIONS = (
     ("local_bifunc", "local_bifunc"),
 )
 THREAD_VARIABLES = (
-    "OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"
+    "OMP_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "MKL_NUM_THREADS",
 )
 
 
@@ -60,6 +62,7 @@ def run(source, script, output):
 
     import numpy as np
     import BiFuncLib
+    from threadpoolctl import threadpool_info
 
     package_path = Path(BiFuncLib.__file__).resolve()
     if not package_path.is_relative_to(source / "BiFuncLib"):
@@ -114,8 +117,14 @@ def run(source, script, output):
 
     versions = {}
     for name in (
-        "numpy", "scipy", "pandas", "scikit-learn", "matplotlib",
-        "genetlib", "networkx", "seaborn",
+        "numpy",
+        "scipy",
+        "pandas",
+        "scikit-learn",
+        "matplotlib",
+        "genetlib",
+        "networkx",
+        "seaborn",
     ):
         try:
             versions[name] = importlib.metadata.version(name)
@@ -128,6 +137,13 @@ def run(source, script, output):
         "versions": versions,
         "script_sha256": script_hash,
         "threads": {key: os.environ.get(key) for key in THREAD_VARIABLES},
+        "threadpools": threadpool_info(),
+        "source_file_sha256": {
+            path.relative_to(source)
+            .as_posix(): hashlib.sha256(path.read_bytes())
+            .hexdigest()
+            for path in sorted((source / "BiFuncLib").glob("*.py"))
+        },
         "iterations": 1,
     }
     metadata_path = output / "metadata.json"

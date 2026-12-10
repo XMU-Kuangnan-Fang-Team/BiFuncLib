@@ -11,7 +11,7 @@ def sparse_bifunc(data, x, K, method="kmea", true_clus=None):
         # Select optimal sparsity parameter via permutation
         mscelto_res = FKMSparseClustering_permute(data.T, x, k, method=method)
         mscelto = mscelto_res["m"]
-        GAP = mscelto_res['GAP']
+        GAP = mscelto_res["GAP"]
         # Perform sparse clustering with selected parameter
         result = FKMSparseClustering(data.T, x, k, mscelto, method)
         # Return with CER if true labels provided
@@ -20,6 +20,7 @@ def sparse_bifunc(data, x, K, method="kmea", true_clus=None):
         else:
             CER = cer(true_clus, result["cluster"])
             return {"result": result, "cer": CER, "GAP": GAP}
+
     # Single K(integer)
     if isinstance(K, int):
         return run_single_k(K)
@@ -36,10 +37,10 @@ def sparse_bifunc(data, x, K, method="kmea", true_clus=None):
         best_result = results[best_idx]
         return {
             "best_K": best_k,
-            "best_obj": max(objs),
+            "best_obj": objs[best_idx],
             "best_result": best_result,
             "all_results": results,
-            "all_objs": objs
+            "all_objs": objs,
         }
     else:
         raise TypeError("K must be a list or an integer")

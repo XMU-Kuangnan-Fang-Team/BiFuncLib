@@ -27,7 +27,7 @@ and script-level plotting/preprocessing are outside those model timings.
 
 The comparator requires exact types, array shapes/dtypes/values, and RNG
 states, with matching NaNs accepted and no numerical tolerance. It handles
-cyclic result dictionaries. Only `runtime` fields in the script's final
+cyclic result dictionaries. SAS's four recorded phase times and `runtime` fields in the script's final
 `replication_results.pickle` are excluded, with their paths listed in the
 report; timing metadata is compared separately. Load only trusted local
 pickle files. Both source checkouts must remain importable when loading them.
@@ -35,3 +35,19 @@ pickle files. Both source checkouts must remain importable when loading them.
 Each version is run **once**. The recorded elapsed times are descriptive;
 they do not establish stable or general speedups. Keep generated snapshots,
 logs, measurements, datasets, and the external replication script out of commits.
+
+## Comparing version 1.2.0
+
+Version 1.2.0 includes numerical correctness fixes as well as performance
+changes. An exact comparison with 1.1.x is useful for identifying changed
+results, but equality is no longer an acceptance criterion for the corrected
+PCA and adaptive-fusion paths. Check the corrected formulas against fixed
+reference states before measuring the complete workflow.
+
+For comparisons with R, use the same input arrays, parameter grids, restart
+counts, and convergence settings. Record which candidates succeed, the
+selected parameters, and actual iterations. Native R and Python random streams
+and KMeans algorithms differ; identical seeds alone do not make their states
+identical. Use explicit initial states and split plans when comparing solver
+steps. Compare complete tuning workflows separately from fixed-parameter
+fits, and disclose any reduced-size comparison.

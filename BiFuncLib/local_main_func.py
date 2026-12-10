@@ -1,7 +1,6 @@
 import numpy as np
 from GENetLib.fda_func import create_bspline_basis
 from GENetLib.fda_func import eval_basis
-from sklearn.cluster import KMeans
 from scipy.linalg import norm
 from itertools import combinations
 import networkx as nx
@@ -9,6 +8,7 @@ import math
 
 from GENetLib.BsplineFunc import BsplineFunc
 from BiFuncLib.AuxFunc import AuxFunc
+from BiFuncLib._kmeans import batched_kmeans
 
 
 # Calculate GCV values from a series of candidate lambda1 to select lambda1
@@ -76,7 +76,7 @@ def generate_inicoef(
     center_lst = [None] * rep_num
     cluster_lst = [None] * rep_num
     for l in range(rep_num):
-        ini_cluster = KMeans(n_clusters=K0, n_init=25).fit(Beta_ini.T)
+        ini_cluster = batched_kmeans(Beta_ini.T, K0, n_init=25)
         center_lst[l] = ini_cluster.cluster_centers_.T
         cluster_lst[l] = ini_cluster.labels_
         obj_value = np.zeros(n)
@@ -185,7 +185,9 @@ def update_Beta(
     V_middle = np.zeros((p, n))
     Beta_old = np.zeros((p, n))
     Beta_new = np.zeros((p, n))
+    roughness = lambda1 * D
     for i in range(n):
+        penalized_gram = ZTZ_lst[i] + roughness
         eta_old = 1
         U_middle[:, i] = Beta[:, i]
         Beta_old[:, i] = U_middle[:, i]
@@ -194,9 +196,7 @@ def update_Beta(
         eps_inner = 0.01 / iter_outer
         while res_inner > eps_inner and iter_inner <= max_iter_inner:
             V_middle[:, i] = U_middle[:, i] - varsigma1 * (
-                ZTZ_lst[i].dot(U_middle[:, i])
-                - ZTY_lst[i]
-                + lambda1 * D.dot(U_middle[:, i])
+                penalized_gram.dot(U_middle[:, i]) - ZTY_lst[i]
             )
             center_index_opt = assign_center_label(V_middle[:, i], Alpha)
             Beta_new[:, i] = (
@@ -520,14 +520,10 @@ def local_admm(
     Beta_trans = np.zeros((p, n))
     for g in np.unique(group):
         Beta_trans[:, group == g] = Alpha_new[:, g].reshape(-1, 1)
+    pair_i, pair_j = np.triu_indices(n, k=1)
     for j in range(p):
         beta_row = Beta_trans[j, :]
-        n = len(beta_row)
-        dist_mat = np.zeros((n, n))
-        for i in range(n):
-            for k in range(n):
-                dist_mat[i, k] = np.abs(beta_row[i] - beta_row[k])
-        adj_vec = dist_mat[np.triu_indices_from(dist_mat, k=1)]
+        adj_vec = np.abs(beta_row[pair_i] - beta_row[pair_j])
         adj_vec[np.abs(adj_vec) <= 0.2] = 0
         adj_mat = adj_vec.reshape(1, -1)
         Ad_final = AuxFunc(n=n, V=adj_mat).create_adjacency(plot=False)
