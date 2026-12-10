@@ -470,14 +470,6 @@ def local_admm(
             max_iter_inner=5,
         )
         Gamma_new = update_Gamma(Gamma_old, Alpha_new, Psi_new, index, kappa)
-        res_outer_vec = np.zeros(S)
-        for s in range(S):
-            i = index[s, 0]
-            j = index[s, 1]
-            res_outer_vec[s] = np.sum(
-                np.square(Alpha_new[:, i] - Alpha_new[:, j] - Psi_new[:, s])
-            )
-        res_outer = np.sqrt(np.sum(res_outer_vec))
         res_outer = norm(Beta_new - Beta_old, "fro") / norm(Beta_old, "fro")
 
         # Function to generate membership of clustering
@@ -600,6 +592,16 @@ def calculate_bic(
     D = BsplineFunc(basisobj=basisobj, Lfdobj=nu).penalty_matrix()
     nlambda2 = len(lambda2_seq)
     nlambda3 = len(lambda3_seq)
+    df_vec = np.zeros(n)
+    if nlambda2 and nlambda3:
+        for i in range(n):
+            Hi = np.dot(
+                Z_lst[i],
+                np.linalg.solve(
+                    np.dot(Z_lst[i].T, Z_lst[i]) + lambda1 * D, Z_lst[i].T
+                ),
+            )
+            df_vec[i] = np.sum(np.diag(Hi))
     funlc_mat_lst = [[None for _ in range(nlambda3)] for _ in range(nlambda2)]
     z = 0
     total_num = nlambda2 * nlambda3
@@ -626,18 +628,10 @@ def calculate_bic(
             cls_no = funlc_result["cls_num"]
             Beta = funlc_result["Beta"]
             error_vec = np.zeros(n)
-            df_vec = np.zeros(n)
             for i in range(n):
                 error_vec[i] = np.sum(
                     np.square(oridata[i] - np.dot(Z_lst[i], Beta[:, i]))
                 )
-                Hi = np.dot(
-                    Z_lst[i],
-                    np.linalg.solve(
-                        np.dot(Z_lst[i].T, Z_lst[i]) + lambda1 * D, Z_lst[i].T
-                    ),
-                )
-                df_vec[i] = np.sum(np.diag(Hi))
             error = math.log(np.sum(error_vec) / N)
             df = np.sum(df_vec) * cls_no / n
             bn = math.log(math.log(n * p))

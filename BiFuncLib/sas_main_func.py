@@ -22,12 +22,12 @@ def get_sigma(x, curve, time, S, piigivej, gcov, n_i, gamma, mu):
         end_idx = n_vec[i + 1]
         y = x.reshape(-1, 1)[start_idx : end_idx + 1, :]
         Si = S[start_idx : end_idx + 1, :]
+        gcov_slice = gcov[:, i * q : (i + 1) * q]
+        trace_term = np.trace(np.dot(Si, np.dot(gcov_slice, Si.T)))
         for j in range(K):
             pp = gamma[i, j, :]
             residual = y.flatten() - np.dot(Si, mu[:, j]) - np.dot(Si, pp)
             dot_term = np.dot(residual, residual.T)
-            gcov_slice = gcov[:, i * q : (i + 1) * q]
-            trace_term = np.trace(np.dot(Si, np.dot(gcov_slice, Si.T)))
             sigma_val += piigivej[i, j] * (dot_term + trace_term)
     return np.array(sigma_val)
 
@@ -60,11 +60,12 @@ def get_numden(x, curve, time, S, piigivej, gcov, n_i, gamma):
         pp = gamma[i, :, :]
         gammai_vec = np.ravel(pp.T, order="F")
         term1 = Si_mat.T @ y
-        term2 = (Si_mat.T @ Si_mat) @ gammai_vec
+        Si_gram = Si_mat.T @ Si_mat
+        term2 = Si_gram @ gammai_vec
         diff_term = term1 - term2
         sum_num = sum_num + pii_vec * diff_term
         matp = np.diag(pii_vec)
-        sum_den = sum_den + matp @ (Si_mat.T @ Si_mat)
+        sum_den = sum_den + matp @ Si_gram
     return sum_num, sum_den
 
 # E-step: update posterior probabilities and random effects
@@ -100,11 +101,12 @@ def get_Estep(par, data, vars_, S, hard, n_i):
         y = x.reshape(-1, 1)[start_index:end_index, :]
         yrep = np.tile(y, (1, K))
         invar = np.diag(np.full(ni_val, 1.0 / sigma))
-        temp_inv = np.linalg.inv(rep2 + Si @ Gamma @ Si.T @ invar)
+        signal_cov = Si @ Gamma @ Si.T
+        temp_inv = np.linalg.inv(rep2 + signal_cov @ invar)
         Cgamma = Gamma - (Gamma @ Si.T @ temp_inv @ invar @ Si @ Gamma)
         centx = yrep - (Si @ mu)
         gamma[i, :, :] = (Cgamma @ Si.T @ invar @ centx).T
-        covx = Si @ Gamma @ Si.T + np.linalg.inv(invar)
+        covx = signal_cov + np.linalg.inv(invar)
         diag2 = centx.T @ np.linalg.inv(covx) @ centx
         d = np.exp(-np.diag(diag2) / 2.0) * pi_vec
         if np.all(d == 0):
@@ -206,7 +208,8 @@ def loglik(
         invvar = (1 / sigma_val) * np.eye(ni)
         covx = Si @ Gamma_mat @ Si.T + np.linalg.inv(invvar)
         L = np.linalg.cholesky(covx)
-        covx_inv = np.linalg.inv(L).T @ np.linalg.inv(L)
+        L_inv = np.linalg.inv(L)
+        covx_inv = L_inv.T @ L_inv
         covx_det = np.linalg.det(covx)
         temp = 0.0
         for ll in range(G):
@@ -565,6 +568,9 @@ def sasfclust_Mstep(
     z_int = 1
     diff_inter = 100
     mu_old = mu.copy()
+    mu_system_base = (
+        S_den * (1 / parameters["sigma"]) + lambda_s * 2 * W_star
+    )
     # LQA optimization for mu with fusion penalty
     while diff_inter > par_LQA["eps_LQA"] and z_int <= par_LQA["MAX_iter_LQA"]:
         mu_vec = np.ravel(mu.T, order="F")
@@ -573,9 +579,7 @@ def sasfclust_Mstep(
         V_l = np.diag(AW_vec / (2 * diff_mat))
         mu_vec = (
             np.linalg.inv(
-                S_den * (1 / parameters["sigma"])
-                + lambda_s * 2 * W_star
-                + 2 * lambda_l * P_tot.T @ V_l @ P_tot
+                mu_system_base + 2 * lambda_l * P_tot.T @ V_l @ P_tot
             )
             @ VY
             * (1 / parameters["sigma"])

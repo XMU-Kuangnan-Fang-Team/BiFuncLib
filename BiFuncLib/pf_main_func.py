@@ -59,19 +59,22 @@ def update_beta(inv, UTY, index1, index2, V1, V2, Lambda1, Lambda2, n, q, p, the
     # Compute A2^T * (V2 + Lambda2/theta)
     V2_tilde = V2 + Lambda2 / theta
     A2TV2_list = []
+    # Ordered integer indices keep cached edge memberships quadratic in size.
+    col_starts = [np.flatnonzero(index2[:, 0] == k) for k in range(q)]
+    col_ends = [np.flatnonzero(index2[:, 1] == k) for k in range(q)]
     for i in range(n):
         A2TV2_i = np.zeros((p, q))
         A2TV2_i[:, 0] = np.sum(
-            V2_tilde[(i * p) : (i * p + p), index2[:, 0] == 0], axis=1
+            V2_tilde[(i * p) : (i * p + p), col_starts[0]], axis=1
         )
         for k in range(1, q - 1):
             A2TV2_i[:, k] = np.sum(
-                V2_tilde[(i * p) : (i * p + p), index2[:, 0] == k], axis=1
+                V2_tilde[(i * p) : (i * p + p), col_starts[k]], axis=1
             ) - np.sum(
-                V2_tilde[(i * p) : (i * p + p), index2[:, 1] == k], axis=1
+                V2_tilde[(i * p) : (i * p + p), col_ends[k]], axis=1
             )
         A2TV2_i[:, q - 1] = -np.sum(
-            V2_tilde[(i * p) : (i * p + p), index2[:, 1] == q - 1], axis=1
+            V2_tilde[(i * p) : (i * p + p), col_ends[q - 1]], axis=1
         )
         A2TV2_list.append(A2TV2_i.T.flatten())
     A2TV2_vec = np.concatenate(A2TV2_list)
@@ -92,13 +95,14 @@ def update_v1(Beta, Lambda1, index1, p, q, n, tau, theta, gamma2):
         i = index1[l, 0]
         j = index1[l, 1]
         U1[:, l] = Beta_mat[:, i] - Beta_mat[:, j] - Lambda1[:, l] / theta
-        if np.linalg.norm(U1[:, l]) >= tau * gamma2:
+        norm_u = np.linalg.norm(U1[:, l])
+        if norm_u >= tau * gamma2:
             V1[:, l] = U1[:, l]
         else:
             V1[:, l] = (
                 (tau * theta / (tau * theta - 1))
                 * np.maximum(
-                    0, (1 - (gamma2 / theta) / np.linalg.norm(U1[:, l]))
+                    0, (1 - (gamma2 / theta) / norm_u)
                 )
                 * U1[:, l]
             )
@@ -117,7 +121,8 @@ def update_v2(Beta, Lambda2, index2, p, q, n, tau, theta, gamma2):
         i = index2[l, 0]
         j = index2[l, 1]
         U2[:, l] = Beta_newmat[:, i] - Beta_newmat[:, j] - Lambda2[:, l] / theta
-        if np.linalg.norm(U2[:, l]) >= np.sqrt(n / q) * tau * gamma2:
+        norm_u = np.linalg.norm(U2[:, l])
+        if norm_u >= np.sqrt(n / q) * tau * gamma2:
             V2[:, l] = U2[:, l]
         else:
             V2[:, l] = (
@@ -127,7 +132,7 @@ def update_v2(Beta, Lambda2, index2, p, q, n, tau, theta, gamma2):
                     (
                         1
                         - (np.sqrt(n / q) * gamma2 / theta)
-                        / np.linalg.norm(U2[:, l])
+                        / norm_u
                     ),
                 )
                 * U2[:, l]
@@ -181,6 +186,11 @@ def biclustr_admm(
     index1 = np.array(list(combinations(range(n), 2)))
     index2 = np.array(list(combinations(range(q), 2)))
     m1, m2 = index1.shape[0], index2.shape[0]
+    # Cache ordered memberships rather than cubic-size boolean masks.
+    row_starts = [np.flatnonzero(index1[:, 0] == k) for k in range(n)]
+    row_ends = [np.flatnonzero(index1[:, 1] == k) for k in range(n)]
+    col_starts = [np.flatnonzero(index2[:, 0] == k) for k in range(q)]
+    col_ends = [np.flatnonzero(index2[:, 1] == k) for k in range(q)]
 
     # Parameters initialization
     Beta_old = Beta_ini.copy()
@@ -279,23 +289,23 @@ def biclustr_admm(
         dual_resi1_sq = 0
         dual_tol1_sq = 0
         # k = 0
-        diff0 = np.sum(V1_new[:, index1[:, 0] == 0], axis=1) - np.sum(V1_old[:, index1[:, 0] == 0], axis=1)
+        diff0 = np.sum(V1_new[:, row_starts[0]], axis=1) - np.sum(V1_old[:, row_starts[0]], axis=1)
         dual_resi1_sq += np.sum(diff0 ** 2)
-        dual_tol1_sq += np.sum(np.sum(Lambda1_new[:, index1[:, 0] == 0], axis=1) ** 2)
+        dual_tol1_sq += np.sum(np.sum(Lambda1_new[:, row_starts[0]], axis=1) ** 2)
         # k = 1 to n-2
         for k in range(1, n - 1):
-            diff_k = (np.sum(V1_new[:, index1[:, 0] == k], axis=1) - 
-                     np.sum(V1_new[:, index1[:, 1] == k], axis=1) -
-                     np.sum(V1_old[:, index1[:, 0] == k], axis=1) + 
-                     np.sum(V1_old[:, index1[:, 1] == k], axis=1))
+            diff_k = (np.sum(V1_new[:, row_starts[k]], axis=1) -
+                     np.sum(V1_new[:, row_ends[k]], axis=1) -
+                     np.sum(V1_old[:, row_starts[k]], axis=1) +
+                     np.sum(V1_old[:, row_ends[k]], axis=1))
             dual_resi1_sq += np.sum(diff_k ** 2)
-            lambda_diff = (np.sum(Lambda1_new[:, index1[:, 0] == k], axis=1) - 
-                          np.sum(Lambda1_new[:, index1[:, 1] == k], axis=1))
+            lambda_diff = (np.sum(Lambda1_new[:, row_starts[k]], axis=1) -
+                          np.sum(Lambda1_new[:, row_ends[k]], axis=1))
             dual_tol1_sq += np.sum(lambda_diff ** 2)
         # k = n-1
-        diff_last = -np.sum(V1_new[:, index1[:, 1] == n - 1], axis=1) + np.sum(V1_old[:, index1[:, 1] == n - 1], axis=1)
+        diff_last = -np.sum(V1_new[:, row_ends[n - 1]], axis=1) + np.sum(V1_old[:, row_ends[n - 1]], axis=1)
         dual_resi1_sq += np.sum(diff_last ** 2)
-        dual_tol1_sq += np.sum(np.sum(Lambda1_new[:, index1[:, 1] == n - 1], axis=1) ** 2)
+        dual_tol1_sq += np.sum(np.sum(Lambda1_new[:, row_ends[n - 1]], axis=1) ** 2)
         dual_resi1 = np.sqrt(dual_resi1_sq)
         dual_tol1 = np.sqrt(n * p * q) * eps_abs + eps_rel * np.sqrt(dual_tol1_sq)
         
@@ -304,25 +314,25 @@ def biclustr_admm(
         dual_tol2_sq = 0
         for i in range(n):
             # k = 0
-            diff0_2 = (np.sum(V2_new[(i * p):(i * p + p), index2[:, 0] == 0], axis=1) - 
-                      np.sum(V2_old[(i * p):(i * p + p), index2[:, 0] == 0], axis=1))
+            diff0_2 = (np.sum(V2_new[(i * p):(i * p + p), col_starts[0]], axis=1) -
+                      np.sum(V2_old[(i * p):(i * p + p), col_starts[0]], axis=1))
             dual_resi2_sq += np.sum(diff0_2 ** 2)
-            dual_tol2_sq += np.sum(np.sum(Lambda2_new[(i * p):(i * p + p), index2[:, 0] == 0], axis=1) ** 2)
+            dual_tol2_sq += np.sum(np.sum(Lambda2_new[(i * p):(i * p + p), col_starts[0]], axis=1) ** 2)
             # k = 1 to q-2
             for k in range(1, q - 1):
-                diff_k_2 = (np.sum(V2_new[(i * p):(i * p + p), index2[:, 0] == k], axis=1) -
-                           np.sum(V2_new[(i * p):(i * p + p), index2[:, 1] == k], axis=1) -
-                           np.sum(V2_old[(i * p):(i * p + p), index2[:, 0] == k], axis=1) +
-                           np.sum(V2_old[(i * p):(i * p + p), index2[:, 1] == k], axis=1))
+                diff_k_2 = (np.sum(V2_new[(i * p):(i * p + p), col_starts[k]], axis=1) -
+                           np.sum(V2_new[(i * p):(i * p + p), col_ends[k]], axis=1) -
+                           np.sum(V2_old[(i * p):(i * p + p), col_starts[k]], axis=1) +
+                           np.sum(V2_old[(i * p):(i * p + p), col_ends[k]], axis=1))
                 dual_resi2_sq += np.sum(diff_k_2 ** 2)
-                lambda_diff_2 = (np.sum(Lambda2_new[(i * p):(i * p + p), index2[:, 0] == k], axis=1) -
-                                np.sum(Lambda2_new[(i * p):(i * p + p), index2[:, 1] == k], axis=1))
+                lambda_diff_2 = (np.sum(Lambda2_new[(i * p):(i * p + p), col_starts[k]], axis=1) -
+                                np.sum(Lambda2_new[(i * p):(i * p + p), col_ends[k]], axis=1))
                 dual_tol2_sq += np.sum(lambda_diff_2 ** 2)
             # k = q-1
-            diff_last_2 = (-np.sum(V2_new[(i * p):(i * p + p), index2[:, 1] == q - 1], axis=1) + 
-                          np.sum(V2_old[(i * p):(i * p + p), index2[:, 1] == q - 1], axis=1))
+            diff_last_2 = (-np.sum(V2_new[(i * p):(i * p + p), col_ends[q - 1]], axis=1) +
+                          np.sum(V2_old[(i * p):(i * p + p), col_ends[q - 1]], axis=1))
             dual_resi2_sq += np.sum(diff_last_2 ** 2)
-            dual_tol2_sq += np.sum(np.sum(Lambda2_new[(i * p):(i * p + p), index2[:, 1] == q - 1], axis=1) ** 2)
+            dual_tol2_sq += np.sum(np.sum(Lambda2_new[(i * p):(i * p + p), col_ends[q - 1]], axis=1) ** 2)
         
         dual_resi2 = np.sqrt(dual_resi2_sq)
         dual_tol2 = np.sqrt(n * p * q) * eps_abs + eps_rel * np.sqrt(dual_tol2_sq)

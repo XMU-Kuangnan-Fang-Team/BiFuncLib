@@ -248,24 +248,10 @@ def pf_bifunc(
                 np.log(np.sum((Y - Y_hat) ** 2) / (n * q))
                 + (np.log(n * q) / (n * q)) * df
             )
+            if l == np.argmin(bic_value_2[: l + 1]):
+                best_result = result
         opt_gamma2 = gamma2[np.argmin(bic_value_2)]
-        result = biclustr_admm(
-            inv_UTY_result,
-            data_list,
-            Y_list,
-            D_d,
-            Beta_ini,
-            n,
-            q,
-            p,
-            gamma1=opt_gamma1,
-            gamma2=opt_gamma2,
-            theta=theta,
-            tau=tau,
-            max_iter=max_iter,
-            eps_abs=eps_abs,
-            eps_rel=eps_rel,
-        )
+        result = best_result
         Ad_final_sam = AuxFunc(n=n, V=result["V1"]).create_adjacency(plot = False)
         G_final_sam = nx.from_numpy_array(Ad_final_sam)
         cls_final_sam = list(nx.connected_components(G_final_sam))

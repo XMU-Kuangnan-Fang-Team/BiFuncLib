@@ -74,26 +74,33 @@ def estep(prms, fd, U):
         mY = prms["my"][k, :]
         YY = Y - np.tile(mY, (n, 1))
         projYY = YY @ U @ U.T
+        inv_bk = 1 / bk
+        log_bk = (p - d) * np.log(bk)
+        log_prop = 2 * np.log(prop[k])
+        log_normal = p * np.log(2 * np.pi)
         if d == 1:
+            inv_dk = 1 / D[k, 0, 0]
+            log_dk = np.log(D[k, 0, 0])
             for i in range(n):
                 QQ[i, k] = (
-                    1 / D[k, 0, 0] * np.sum(np.square(projYY[i, :]))
-                    + 1 / bk * np.sum(np.square(YY[i, :] - projYY[i, :]))
-                    + (p - d) * np.log(bk)
-                    + np.log(D[k, 0, 0])
-                    - 2 * np.log(prop[k])
-                    + p * np.log(2 * np.pi)
+                    inv_dk * np.sum(np.square(projYY[i, :]))
+                    + inv_bk * np.sum(np.square(YY[i, :] - projYY[i, :]))
+                    + log_bk
+                    + log_dk
+                    - log_prop
+                    + log_normal
                 )
         else:
             sY = U @ inv(D[k, :d, :d]) @ U.T
+            log_dk = np.log(np.linalg.det(D[k, :d, :d]))
             for i in range(n):
                 QQ[i, k] = (
                     projYY[i, :] @ sY @ projYY[i, :].T
-                    + 1 / bk * np.sum(np.square(YY[i, :] - projYY[i, :]))
-                    + (p - d) * np.log(bk)
-                    + np.log(np.linalg.det(D[k, :d, :d]))
-                    - 2 * np.log(prop[k])
-                    + p * np.log(2 * np.pi)
+                    + inv_bk * np.sum(np.square(YY[i, :] - projYY[i, :]))
+                    + log_bk
+                    + log_dk
+                    - log_prop
+                    + log_normal
                 )
     A = -0.5 * QQ
     loglik = np.sum(
@@ -224,6 +231,7 @@ def mstep(fd, U, T, model):
     W = inprod(fd["basis"], fd["basis"])
     U = W.T @ U
     X = Y @ U
+    C = np.cov(Y, rowvar=False)
     for k in range(K):
         nk = np.sum(T[:, k])
         prop[k] = nk / n
@@ -241,7 +249,6 @@ def mstep(fd, U, T, model):
         )
         YY = Y - np.tile(m[k, :], (n, 1))
         Ck = (T[:, k].reshape(-1, 1) * np.array(YY)).T @ np.array(YY) / (nk - 1)
-        C = np.cov(Y, rowvar=False)
         # Model-specific covariance parameterization
         if model == "DkBk":
             D[k, :d, :d] = (Ck @ U).T @ U

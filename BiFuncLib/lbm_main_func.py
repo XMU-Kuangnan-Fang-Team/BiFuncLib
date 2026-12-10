@@ -80,13 +80,14 @@ def mypca_fd(fdobj_, center=True):
         coef = fdobj[0]["coefs"].T
         for i in range(1, len(fdobj)):
             coef = np.hstack((coef, fdobj[i]["coefs"].T))
+        W_chol = cholesky(W_tot)
         mat_interm = (
-            coef @ cholesky(W_tot) / np.sqrt(fdobj[0]["coefs"].shape[1] - 1)
+            coef @ W_chol / np.sqrt(fdobj[0]["coefs"].shape[1] - 1)
         )
         cov = mat_interm.T @ mat_interm
         valeurs_propres, vecteurs_propres = eig(cov)
         valeurs_propres = valeurs_propres.real
-        bj = solve(cholesky(W_tot), vecteurs_propres)
+        bj = solve(W_chol, vecteurs_propres)
         fonctionspropres = copy.deepcopy(fdobj[0])
         fonctionspropres["coefs"] = bj
         scores = coef @ W_tot @ bj
@@ -109,12 +110,13 @@ def mypca_fd(fdobj_, center=True):
         W = inprod(fdobj["basis"], fdobj["basis"])
         W[W < 1e-15] = 0
         coef = fdobj["coefs"].T
-        mat_interm = 1 / np.sqrt(coef.shape[0] - 1) * np.dot(coef, cholesky(W))
+        W_chol = cholesky(W)
+        mat_interm = 1 / np.sqrt(coef.shape[0] - 1) * np.dot(coef, W_chol)
         cov = mat_interm.T @ mat_interm
         valeurs_propres, vecteurs_propres = eig(cov)
         valeurs_propres = valeurs_propres.real
         fonctionspropres = copy.deepcopy(fdobj)
-        bj = solve(cholesky(W), vecteurs_propres)
+        bj = solve(W_chol, vecteurs_propres)
         fonctionspropres["coefs"] = bj
         scores = inprod(fdobj, fonctionspropres)
         varprop = valeurs_propres / sum(valeurs_propres)
@@ -139,10 +141,9 @@ def cattell(x, thd=0.01):
             break
     return d
 
-# Compute cost for row cluster assignment
-def estep_Z_cost(xx, alpha, beta, mu, a, b, d, Q, k, l, Wmat):
+# Compute assignment cost with a block projection already evaluated.
+def _estep_cost(xx, mu, a, b, d, Qkl, k, l, prior):
     nbasis = xx.shape[1]
-    Qkl = np.dot(Wmat[k][l], Q[k][l])
     Pa = (
         (xx - np.ones((xx.shape[0], 1)) @ mu[k, l, :].reshape(1, -1))
         @ Qkl
@@ -154,28 +155,19 @@ def estep_Z_cost(xx, alpha, beta, mu, a, b, d, Q, k, l, Wmat):
         + 1 / b[k, l] * np.sum(np.square(Pb), axis=1)
         + d[k, l] * np.log(a[k, l])
         + (nbasis - d[k, l]) * np.log(b[k, l])
-        - 2 * np.log(beta[l])
+        - 2 * np.log(prior)
     )
     return A.T
 
+# Compute cost for row cluster assignment
+def estep_Z_cost(xx, alpha, beta, mu, a, b, d, Q, k, l, Wmat):
+    Qkl = np.dot(Wmat[k][l], Q[k][l])
+    return _estep_cost(xx, mu, a, b, d, Qkl, k, l, beta[l])
+
 # Compute cost for column cluster assignment
 def estep_W_cost(xx, alpha, beta, mu, a, b, d, Q, k, l, Wmat):
-    nbasis = xx.shape[1]
     Qkl = np.dot(Wmat[k][l], Q[k][l])
-    Pa = (
-        (xx - np.ones((xx.shape[0], 1)) @ mu[k, l, :].reshape(1, -1))
-        @ Qkl
-        @ Qkl.T
-    )
-    Pb = Pa + (np.ones((xx.shape[0], 1)) @ mu[k, l, :].reshape(1, -1)) - xx
-    A = (
-        1 / a[k, l] * np.sum(np.square(Pa), axis=1)
-        + 1 / b[k, l] * np.sum(np.square(Pb), axis=1)
-        + d[k, l] * np.log(a[k, l])
-        + (nbasis - d[k, l]) * np.log(b[k, l])
-        - 2 * np.log(alpha[k])
-    )
-    return A.T
+    return _estep_cost(xx, mu, a, b, d, Qkl, k, l, alpha[k])
 
 # Compute log-likelihood cost for given block
 def estep_lik_cost(xx, alpha, beta, mu, a, b, d, Q, k, l, Wmat):
@@ -201,19 +193,25 @@ def estep_Z(X, alpha, beta, mu, a, b, d, Q, W, Wmat):
     K = len(alpha)
     L = len(beta)
     P = np.full((X.shape[0], K), np.nan)
+    # Assignment costs only read these slices; reuse each column partition.
+    col_masks = [W[:, l] == 1 for l in range(L)]
+    col_counts = [np.sum(W[:, l]) for l in range(L)]
+    col_data = [X[:, mask, :] for mask in col_masks]
     for k in range(K):
         A = np.full((X.shape[0], X.shape[1]), np.nan)
         for l in range(L):
-            Xl = X[:, W[:, l] == 1, :]
-            if np.sum(W[:, l]) == 1:
-                A[:, W[:, l] == 1] = estep_Z_cost(
-                    Xl, alpha, beta, mu, a, b, d, Q, k, l, Wmat
+            Xl = col_data[l]
+            if col_counts[l] == 1 or Xl.shape[1]:
+                Qkl = np.dot(Wmat[k][l], Q[k][l])
+            if col_counts[l] == 1:
+                A[:, col_masks[l]] = _estep_cost(
+                    Xl, mu, a, b, d, Qkl, k, l, beta[l]
                 )
             else:
-                A[:, W[:, l] == 1] = np.column_stack(
+                A[:, col_masks[l]] = np.column_stack(
                     [
-                        estep_Z_cost(
-                            Xl[:, j, :], alpha, beta, mu, a, b, d, Q, k, l, Wmat
+                        _estep_cost(
+                            Xl[:, j, :], mu, a, b, d, Qkl, k, l, beta[l]
                         ).T
                         for j in range(Xl.shape[1])
                     ]
@@ -229,19 +227,25 @@ def estep_W(X, alpha, beta, mu, a, b, d, Q, Z, Wmat):
     K = len(alpha)
     L = len(beta)
     P = np.full((X.shape[1], L), np.nan)
+    # Assignment costs only read these slices; reuse each row partition.
+    row_masks = [Z[:, k] == 1 for k in range(K)]
+    row_counts = [np.sum(Z[:, k]) for k in range(K)]
+    row_data = [X[mask, :, :] for mask in row_masks]
     for l in range(L):
         A = np.full((X.shape[0], X.shape[1]), np.nan)
         for k in range(K):
-            Xk = X[Z[:, k] == 1, :, :]
-            if np.sum(Z[:, k]) == 1:
-                A[Z[:, k] == 1, :] = estep_W_cost(
-                    Xk, alpha, beta, mu, a, b, d, Q, k, l, Wmat
+            Xk = row_data[k]
+            if row_counts[k] == 1 or Xk.shape[1]:
+                Qkl = np.dot(Wmat[k][l], Q[k][l])
+            if row_counts[k] == 1:
+                A[row_masks[k], :] = _estep_cost(
+                    Xk, mu, a, b, d, Qkl, k, l, alpha[k]
                 )
             else:
-                A[Z[:, k] == 1, :] = np.column_stack(
+                A[row_masks[k], :] = np.column_stack(
                     [
-                        estep_W_cost(
-                            Xk[:, j, :], alpha, beta, mu, a, b, d, Q, k, l, Wmat
+                        _estep_cost(
+                            Xk[:, j, :], mu, a, b, d, Qkl, k, l, alpha[k]
                         ).T
                         for j in range(Xk.shape[1])
                     ]
@@ -261,11 +265,10 @@ def compute_complete_likelihood(X, alpha, beta, mu, a, b, d, Q, Z, W, Wmat):
             if np.sum(W[:, l]) == 1 or np.sum(Z[:, k]) == 1:
                 Xkl = X[Z[:, k] == 1][:, W[:, l] == 1]
             else:
+                block = X[Z[:, k] == 1, :, :][:, W[:, l] == 1, :]
                 Xkl = np.column_stack(
                     [
-                        X[Z[:, k] == 1, :, :][:, W[:, l] == 1, :][
-                            :, :, t
-                        ].flatten("F")
+                        block[:, :, t].flatten("F")
                         for t in range(X.shape[2])
                     ]
                 )
@@ -515,11 +518,10 @@ def lbm_main_func(
                 if np.sum(W[:, l]) == 1 or np.sum(Z[:, k]) == 1:
                     x = C_tot[Z[:, k] == 1, :, :][:, W[:, l] == 1, :]
                 else:
+                    block = C_tot[Z[:, k] == 1, :, :][:, W[:, l] == 1, :]
                     x = np.column_stack(
                         [
-                            C_tot[Z[:, k] == 1, :, :][:, W[:, l] == 1, :][
-                                :, :, t
-                            ].flatten("F")
+                            block[:, :, t].flatten("F")
                             for t in range(C_tot.shape[2])
                         ]
                     )
@@ -586,11 +588,10 @@ def lbm_main_func(
             if np.sum(W[:, l]) == 1 or np.sum(Z[:, k]) == 1:
                 x = C_tot[Z[:, k] == 1, :, :][:, W[:, l] == 1, :]
             else:
+                block = C_tot[Z[:, k] == 1, :, :][:, W[:, l] == 1, :]
                 x = np.column_stack(
                     [
-                        C_tot[Z[:, k] == 1, :, :][:, W[:, l] == 1, :][
-                            :, :, t
-                        ].flatten("F")
+                        block[:, :, t].flatten("F")
                         for t in range(C_tot.shape[2])
                     ]
                 )
